@@ -32,7 +32,10 @@ void main() {
   const String url = 'https://e-hentai.org/archiver.php?gid=1&token=abc';
 
   final _RecordingAdapter adapter = _RecordingAdapter();
-  final EHRequest request = EHRequest()..dioForTesting = (Dio()..httpClientAdapter = adapter);
+
+  /// The default is the opposite of what the JSON API needs, because Dio would imply JSON for a Map by itself.
+  final EHRequest request = EHRequest()
+    ..dioForTesting = (Dio(BaseOptions(contentType: Headers.formUrlEncodedContentType))..httpClientAdapter = adapter);
 
   setUpAll(() => isolateService.doInitBean());
 

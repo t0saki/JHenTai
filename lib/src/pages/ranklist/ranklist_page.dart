@@ -32,7 +32,7 @@ class RanklistPage extends BasePage {
     if (pausedPageCount == null) {
       return null;
     }
-    return TextButton(onPressed: logic.loadMore, child: Text('filterScanPaused'.trArgs([pausedPageCount.toString()])));
+    return TextButton(onPressed: logic.continueScan, child: Text('filterScanPaused'.trArgs([pausedPageCount.toString()])));
   }
 
   @override

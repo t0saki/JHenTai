@@ -3,11 +3,14 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/gallery_image.dart';
 import 'package:jhentai/src/model/gallery_metadata.dart';
 import 'package:jhentai/src/model/gallery_tag.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
+import 'package:jhentai/src/service/local_block_rule_service.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:path/path.dart' as p;
@@ -29,6 +32,7 @@ Gallery buildGallery({
   String category = 'Doujinshi',
   double rating = 4.5,
   int? pageCount = 20,
+  String? uploader,
   Iterable<String> tags = const [],
 }) {
   return Gallery(
@@ -39,6 +43,7 @@ Gallery buildGallery({
     pageCount: pageCount,
     rating: rating,
     hasRated: false,
+    uploader: uploader,
     publishTime: '2026-12-28 00:00',
     isExpunged: false,
     tags: buildTags(tags),
@@ -61,6 +66,39 @@ GalleryMetadata buildMetadata(int gid, {Iterable<String> tags = const [], int pa
     torrentCount: 0,
     tags: buildTags(tags),
   );
+}
+
+class InMemoryLocalConfigService extends LocalConfigService {
+  final Map<(ConfigEnum, String), String> values = {};
+
+  @override
+  Future<int> write({required ConfigEnum configKey, String subConfigKey = LocalConfigService.defaultSubConfigKey, required String value}) async {
+    values[(configKey, subConfigKey)] = value;
+    return 1;
+  }
+
+  @override
+  Future<String?> read({required ConfigEnum configKey, String subConfigKey = LocalConfigService.defaultSubConfigKey}) async =>
+      values[(configKey, subConfigKey)];
+}
+
+class NoLocalBlockRuleService extends LocalBlockRuleService {
+  @override
+  Future<List<T>> executeRules<T>(List<T> items) async => items;
+}
+
+/// Replaces the services a list page reads from the database for every test
+void setUpWithoutDatabase() {
+  LocalConfigService originalLocalConfig = localConfigService;
+  LocalBlockRuleService originalLocalBlockRule = localBlockRuleService;
+  setUp(() {
+    localConfigService = InMemoryLocalConfigService();
+    localBlockRuleService = NoLocalBlockRuleService();
+  });
+  tearDown(() {
+    localConfigService = originalLocalConfig;
+    localBlockRuleService = originalLocalBlockRule;
+  });
 }
 
 /// Lets [log] write into a temporary directory

@@ -3,11 +3,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/fork/filter/gallery_tag_enricher.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
+import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/gallery_page.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/pages/popular/popular_page_logic.dart';
+import 'package:jhentai/src/service/local_block_rule_service.dart';
+import 'package:jhentai/src/service/tag_translation_service.dart';
 import 'package:jhentai/src/widget/eh_search_config_dialog.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
@@ -42,8 +46,31 @@ class _FakePopularPageLogic extends PopularPageLogic {
   }
 }
 
+class _FakeTagTranslationService extends TagTranslationService {
+  @override
+  bool get isReady => true;
+
+  @override
+  Future<TagData?> getTagTranslation(String namespace, String key) async {
+    return key == 'yaoi' ? TagData(namespace: namespace, key: key, translatedNamespace: '男性', tagName: '男同') : null;
+  }
+}
+
+/// Blocks gallery 3 and records what it was asked about
+class _FakeLocalBlockRuleService extends LocalBlockRuleService {
+  final List<List<(int gid, String? tagName)>> calls = [];
+
+  @override
+  Future<List<T>> executeRules<T>(List<T> items) async {
+    List<Gallery> galleries = items.cast<Gallery>();
+    calls.add(galleries.map((g) => (g.gid, g.tags.values.first.first.tagData.tagName)).toList());
+    return items.where((item) => (item as Gallery).gid != 3).toList();
+  }
+}
+
 void main() {
   setUpLog();
+  setUpWithoutDatabase();
 
   late _FakePopularPageLogic logic;
 
@@ -99,6 +126,21 @@ void main() {
       expect(logic.state.loadingState, LoadingState.noMore);
       expect(logic.state.refreshState, LoadingState.idle);
     }
+  });
+
+  test('filters enriched tags by translated name, then applies block rules to what is left', () async {
+    TagTranslationService originalTranslation = tagTranslationService;
+    _FakeLocalBlockRuleService blockRule = _FakeLocalBlockRuleService();
+    tagTranslationService = _FakeTagTranslationService();
+    localBlockRuleService = blockRule;
+    addTearDown(() => tagTranslationService = originalTranslation);
+
+    logic.state.searchConfig = config(keyword: '男同');
+    await logic.loadMore();
+    expect(blockRule.calls, [
+      [(1, '男同'), (3, '男同')],
+    ]);
+    expect(gids(), [1]);
   });
 
   group('dialog', () {

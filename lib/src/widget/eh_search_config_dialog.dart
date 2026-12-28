@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
+import 'package:jhentai/src/fork/filter/suggestion_term.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/pages/search/mixin/search_page_mixin.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
@@ -784,13 +785,8 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
       suggestions = await tagTranslationService.searchTags(keyword, limit: 100);
     } else {
       try {
-        String lastPart = keyword.split(' ').last;
-        String effectivePart = lastPart;
-        String? operator;
-        if (lastPart.startsWith('-') || lastPart.startsWith('~')) {
-          operator = lastPart[0];
-          effectivePart = lastPart.substring(1);
-        }
+        SuggestionTerm term = findSuggestionTerm(keyword);
+        String effectivePart = term.text;
 
         if (effectivePart.isEmpty) {
           suggestions = [];
@@ -799,10 +795,10 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
           suggestions = tags
               .map((t) => (
                     searchText: keyword,
-                    matchStart: keyword.length - lastPart.length,
+                    matchStart: term.start,
                     matchEnd: keyword.length,
                     tagData: TagData(namespace: t.namespace, key: t.key),
-                    operator: operator,
+                    operator: term.operator,
                     score: 0.0,
                     namespaceMatch: t.namespace.contains(effectivePart)
                         ? (start: t.namespace.indexOf(effectivePart), end: t.namespace.indexOf(effectivePart) + effectivePart.length)

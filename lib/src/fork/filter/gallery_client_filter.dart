@@ -47,10 +47,10 @@ class GalleryClientFilter {
     );
   }
 
-  bool get isActive => _excludedCategories.isNotEmpty || _minimumRating > 1 || needsPageCount || needsTags;
+  bool get isActive => _excludedCategories.isNotEmpty || _minimumRating > 1 || needsPageCount || _language != null || _terms.isNotEmpty;
 
   /// Whether the tags of a gallery are required to decide
-  bool get needsTags => _language != null || _terms.isNotEmpty;
+  bool get needsTags => _language != null || _terms.any((term) => term.needsTags);
 
   bool get needsPageCount => _pageAtLeast != null || _pageAtMost != null;
 
@@ -120,11 +120,22 @@ class GalleryClientFilter {
 
 enum GalleryFilterOperator { include, exclude, or }
 
-/// One search term in EHentai syntax: [-~][namespace:]key[$], where the key can be quoted
+/// One search term in EHentai syntax: [-~][namespace:]key[*][$], where the key can be quoted, see https://ehwiki.org/wiki/Gallery_Searching
 class GalleryFilterTerm {
+  static const String titleQualifier = 'title';
+  static const String uploaderQualifier = 'uploader';
+
+  /// Names the site accepts besides those of [EHNamespace]
+  static const Map<String, String> _namespaceAlternates = {
+    'char': 'character',
+    'circle': 'group',
+    'lang': 'language',
+    'series': 'parody',
+  };
+
   final GalleryFilterOperator operator;
 
-  /// Full name of the namespace, null to match the title and tags of every namespace
+  /// Full name of the namespace or one of the qualifiers above, null to match the title and tags of every namespace
   final String? namespace;
 
   /// Lower-cased
@@ -133,7 +144,12 @@ class GalleryFilterTerm {
   /// Whether a tag must equal [key] instead of starting with it
   final bool exact;
 
-  const GalleryFilterTerm({required this.operator, this.namespace, required this.key, required this.exact});
+  /// Whether [key] was followed by a wildcard. Only makes a difference for uploaders, other keys match by prefix anyway.
+  final bool wildcard;
+
+  const GalleryFilterTerm({required this.operator, this.namespace, required this.key, required this.exact, this.wildcard = false});
+
+  bool get needsTags => namespace != titleQualifier && namespace != uploaderQualifier;
 
   /// Splits by whitespaces outside double quotes. Terms without a key are dropped.
   static List<GalleryFilterTerm> parse(String text) {
@@ -154,7 +170,7 @@ class GalleryFilterTerm {
     int colonIndex = key.indexOf(':');
     if (colonIndex > 0) {
       /// An unknown prefix is a part of the text, e.g. re:zero
-      namespace = EHNamespace.findNameSpaceFromDescOrAbbr(key.substring(0, colonIndex))?.desc;
+      namespace = _parseNamespace(key.substring(0, colonIndex));
       if (namespace != null) {
         key = key.substring(colonIndex + 1);
       }
@@ -165,18 +181,40 @@ class GalleryFilterTerm {
       key = key.substring(0, key.length - 1);
     }
 
+    bool wildcard = key.endsWith('*') || key.endsWith('%');
+    if (wildcard) {
+      key = key.replaceFirst(RegExp(r'[*%]+$'), '');
+    }
+
     key = key.trim();
-    return key.isEmpty ? null : GalleryFilterTerm(operator: operator, namespace: namespace, key: key, exact: exact);
+    return key.isEmpty ? null : GalleryFilterTerm(operator: operator, namespace: namespace, key: key, exact: exact, wildcard: wildcard);
+  }
+
+  static String? _parseNamespace(String prefix) {
+    if (prefix == titleQualifier || prefix == uploaderQualifier) {
+      return prefix;
+    }
+    return _namespaceAlternates[prefix] ?? EHNamespace.findNameSpaceFromDescOrAbbr(prefix)?.desc;
   }
 
   bool matches(Gallery g) {
+    if (namespace == titleQualifier) {
+      return _matchesTitle(g);
+    }
+    if (namespace == uploaderQualifier) {
+      String? uploader = g.uploader?.toLowerCase();
+      return uploader != null && (wildcard ? uploader.startsWith(key) : uploader == key);
+    }
     if (namespace != null) {
       return g.tags[namespace]?.any(_matchesTagKey) ?? false;
     }
 
-    return g.title.toLowerCase().contains(key) ||
+    return _matchesTitle(g) ||
         g.tags.values.any((tags) => tags.any((tag) => _matchesTagKey(tag) || (tag.tagData.tagName?.toLowerCase().contains(key) ?? false)));
   }
+
+  /// Anywhere, even in the middle of a word, as the site does
+  bool _matchesTitle(Gallery g) => g.title.toLowerCase().contains(key);
 
   bool _matchesTagKey(GalleryTag tag) {
     String tagKey = tag.tagData.key.toLowerCase();

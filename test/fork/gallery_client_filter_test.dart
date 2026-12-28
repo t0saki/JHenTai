@@ -160,6 +160,47 @@ void main() {
       expect(matchesKeyword('-summer', gallery), isFalse);
     });
 
+    test('terms without namespace match anywhere in a title but not in the middle of a tag, as the site does', () {
+      Gallery strawberry = buildGallery(title: 'Strawberry', tags: ['character:asuka']);
+      expect(matchesKeyword('berry', strawberry), isTrue);
+      expect(matchesKeyword('-berry', strawberry), isFalse);
+      expect(matchesKeyword('suka', strawberry), isFalse);
+    });
+
+    test('trailing wildcards', () {
+      expect(matchesKeyword('female:big*', gallery), isTrue);
+      expect(matchesKeyword('-female:big%', gallery), isFalse);
+      expect(matchesKeyword('female:"big br*"', gallery), isTrue);
+      expect(matchesKeyword('zer*', gallery), isTrue);
+      expect(GalleryClientFilter.fromSearchConfig(SearchConfig(keyword: '* female:%')).isActive, isFalse);
+    });
+
+    test('alternate namespace names of the site', () {
+      Gallery tagged = buildGallery(tags: ['character:asuka', 'group:abc', 'language:chinese', 'parody:eva']);
+      for (String keyword in ['char:asuka', 'circle:abc', 'lang:chinese', 'series:eva']) {
+        expect(matchesKeyword(keyword, tagged), isTrue, reason: keyword);
+        expect(matchesKeyword('-$keyword', tagged), isFalse, reason: keyword);
+      }
+    });
+
+    test('title and uploader qualifiers need no tags', () {
+      Gallery uploaded = buildGallery(title: 'Maid', uploader: 'Bob', tags: ['female:yuri']);
+      expect(matchesKeyword('title:maid', uploaded), isTrue);
+      expect(matchesKeyword('-title:maid', uploaded), isFalse);
+      expect(matchesKeyword('title:yuri', uploaded), isFalse);
+      expect(matchesKeyword('uploader:bob', uploaded), isTrue);
+      expect(matchesKeyword('-uploader:bob', uploaded), isFalse);
+      expect(matchesKeyword('uploader:bo', uploaded), isFalse);
+      expect(matchesKeyword('uploader:bo*', uploaded), isTrue);
+      expect(matchesKeyword('uploader:bob', gallery), isFalse);
+      expect(matchesKeyword('-uploader:bob', gallery), isTrue);
+
+      GalleryClientFilter filter = GalleryClientFilter.fromSearchConfig(SearchConfig(keyword: 'title:maid uploader:bob'));
+      expect(filter.isActive, isTrue);
+      expect(filter.needsTags, isFalse);
+      expect(filter.needsTagTranslation, isFalse);
+    });
+
     test('terms without namespace match translated names', () {
       Gallery translated = buildGallery();
       translated.tags = buildTags(['female:big breasts']);

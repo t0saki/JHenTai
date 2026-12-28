@@ -13,6 +13,7 @@ import 'package:jhentai/src/pages/ranklist/ranklist_page.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_logic.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
 import 'filter_test_util.dart';
@@ -28,9 +29,6 @@ class _FakeRanklistPageLogic extends RanklistPageLogic {
   final List<Object> failures = [];
   Object? Function(int pageIndex)? failWith;
   Completer<void>? gate;
-
-  @override
-  bool get useSearchConfig => false;
 
   @override
   Duration get scanPageInterval => interval;
@@ -86,6 +84,7 @@ class _FakeRanklistPageLogic extends RanklistPageLogic {
 
 void main() {
   setUpLog();
+  setUpWithoutDatabase();
 
   late _FakeRanklistPageLogic logic;
 
@@ -128,7 +127,7 @@ void main() {
       expect(logic.pausedPageCount, isNull);
     });
 
-    test('pauses after 5 pages and continues when triggered again', () async {
+    test('pauses after 5 pages and continues when user asks for it', () async {
       filterManga();
       logic.matchesPerPage = 1;
       await logic.loadMore();
@@ -137,10 +136,58 @@ void main() {
       expect(logic.state.loadingState, LoadingState.noData);
       expect(logic.pausedPageCount, 5);
 
+      /// the last card may still ask for more
       await logic.loadMore();
+      expect(logic.pages, hasLength(5));
+
+      await logic.continueScan();
       expect(logic.pages, List.generate(10, (i) => i));
       expect(logic.state.galleries, hasLength(10));
       expect(logic.pausedPageCount, 10);
+    });
+
+    test('loads without user action in between share 5 pages, also if they find enough', () async {
+      filterManga();
+      logic.matchesPerPage = 5;
+      await logic.loadMore();
+      await logic.loadMore();
+      expect(logic.pages, [0, 1, 2, 3]);
+      expect(logic.state.loadingState, LoadingState.idle);
+
+      await logic.loadMore();
+      expect(logic.pages, [0, 1, 2, 3, 4]);
+      expect(logic.pausedPageCount, 5);
+
+      logic.matchesPerPage = 10;
+      await logic.continueScan();
+      expect(logic.pages, hasLength(6));
+      expect(logic.state.loadingState, LoadingState.idle);
+
+      for (int i = 0; i < 10; i++) {
+        await logic.loadMore();
+      }
+      expect(logic.pages, hasLength(10));
+      expect(logic.pausedPageCount, 10);
+    });
+
+    test('starting over after a jump that found nothing is a new list', () async {
+      await logic.loadMore();
+      filterManga();
+      await logic.jumpPageByIndex(197);
+      expect(logic.pages, [0, 197, 198, 199]);
+      expect(logic.state.loadingState, LoadingState.noData);
+      expect(logic.state.prevPageIndexToLoad, isNull);
+
+      logic.matchesPerPage = 10;
+      await logic.loadMore();
+      await logic.handlePullDown();
+      expect(logic.pages, [0, 197, 198, 199, 0, 0]);
+      expect(logic.state.galleries.first.title, '0-0');
+      expect(logic.state.galleries, hasLength(10));
+
+      logic.matchesPerPage = 0;
+      await logic.loadMore();
+      expect(logic.pausedPageCount, 5);
     });
 
     test('stops at the last page', () async {
@@ -148,7 +195,7 @@ void main() {
       logic.totalPages = 7;
       logic.matchesPerPage = 1;
       await logic.loadMore();
-      await logic.loadMore();
+      await logic.continueScan();
       expect(logic.pages, List.generate(7, (i) => i));
       expect(logic.state.loadingState, LoadingState.noMore);
       expect(logic.pausedPageCount, isNull);
@@ -380,5 +427,50 @@ void main() {
         await tester.pump(const Duration(seconds: 1));
       });
     }
+
+    void setUpView(WidgetTester tester, Size size, ListMode listMode) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      ListMode originalListMode = styleSetting.listMode.value;
+      styleSetting.listMode.value = listMode;
+      addTearDown(() => styleSetting.listMode.value = originalListMode);
+    }
+
+    for ((Size, ListMode) variant in const [
+      (Size(1280, 800), ListMode.waterfallFlowSmall),
+      (Size(800, 1280), ListMode.waterfallFlowSmall),
+      (Size(800, 1280), ListMode.waterfallFlowBig),
+    ]) {
+      testWidgets('pauses after 5 pages with enough matches that do not fill the screen, $variant', (tester) async {
+        setUpView(tester, variant.$1, variant.$2);
+        await pumpPage(tester, matchesPerPage: 2);
+        await pumpFor(tester, const Duration(seconds: 20));
+        expect(logic.pages, [0, 1, 2, 3, 4]);
+        expect(logic.state.galleries, hasLength(10));
+
+        await tester.tap(find.text('已扫描 5 页，点击继续'));
+        await pumpFor(tester, const Duration(seconds: 20));
+        expect(logic.pages, List.generate(10, (i) => i));
+
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 1));
+      });
+    }
+
+    testWidgets('never pauses while user scrolls through enough matches', (tester) async {
+      setUpView(tester, const Size(1280, 800), ListMode.listWithoutTags);
+      await pumpPage(tester, matchesPerPage: 10);
+      await pumpFor(tester, const Duration(seconds: 5));
+      for (int i = 0; i < 12; i++) {
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -1000));
+        await pumpFor(tester, const Duration(seconds: 3));
+        expect(logic.pausedPageCount, isNull);
+      }
+      expect(logic.pages.length, greaterThan(7));
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
   });
 }

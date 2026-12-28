@@ -1,7 +1,8 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/exception/eh_site_exception.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
@@ -24,9 +25,14 @@ import 'client_filter_logic_mixin.dart';
 /// - noMore / noData: that was the last page
 /// - idle: no active filter or enough new matches, the next load starts when the last card is built
 /// - loading: too few matches, the run continues with the next page
-/// - noData with [pausedPageCount] set: too few matches but the run used up its pages, only a tap starts the next load
+/// - noData with [pausedPageCount] set: too few matches but the pages are used up, only a tap starts the next load
+///
+/// Loads started by the last card, which is built without any user action as long as the cards don't fill the screen, share the pages
+/// of the user action before them.
 mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
   static const int minMatchesPerLoad = 10;
+
+  /// How many pages can be scanned by one run, and by all runs without any user action in between
   static const int maxPagesPerLoad = 5;
 
   Duration get scanPageInterval => const Duration(milliseconds: 1500);
@@ -37,6 +43,7 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
 
   int _generation = 0;
   int _scannedPageCount = 0;
+  int _pageCountSinceUserAction = 0;
   bool _isFirstPageOfList = true;
   bool _enrichmentRefused = false;
   DateTime? _lastPageRequestTime;
@@ -53,6 +60,14 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
 
   @override
   void onTagEnrichmentRefused() => _enrichmentRefused = true;
+
+  @override
+  bool onUserScroll(UserScrollNotification notification) {
+    if (notification.direction != ScrollDirection.idle) {
+      _pageCountSinceUserAction = 0;
+    }
+    return super.onUserScroll(notification);
+  }
 
   @override
   Future<void> handleClearAndRefresh() => _loadNewList(0);
@@ -72,6 +87,7 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
     state.nextPageIndexToLoad = pageIndex;
     _pausedPageCount = null;
     _scannedPageCount = 0;
+    _pageCountSinceUserAction = 0;
     _isFirstPageOfList = true;
 
     jump2Top();
@@ -88,6 +104,7 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
     }
 
     _ScanRun run = _startRun();
+    _pageCountSinceUserAction = 0;
     state.refreshState = LoadingState.loading;
     updateSafely([refreshStateId]);
 
@@ -105,12 +122,34 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
       return;
     }
 
+    if (state.loadingState != LoadingState.idle) {
+      /// The last card may still ask for more in the frame that paused the scan, see [continueScan]
+      if (_pausedPageCount != null && state.galleries.isNotEmpty) {
+        return;
+      }
+      _pageCountSinceUserAction = 0;
+    } else if (clientFilter.isActive && _pageCountSinceUserAction >= maxPagesPerLoad) {
+      state.loadingState = LoadingState.noData;
+      _pausedPageCount = _scannedPageCount;
+      updateSafely();
+      return;
+    }
+
     _ScanRun run = _startRun();
     state.loadingState = LoadingState.loading;
     _pausedPageCount = null;
     updateSafely([state.galleries.isEmpty ? bodyId : loadingStateId]);
 
     await _scan(run);
+  }
+
+  /// User asks to go on with a paused scan
+  Future<void> continueScan() async {
+    if (_isBusy) {
+      return;
+    }
+    _pausedPageCount = null;
+    await loadMore();
   }
 
   @override
@@ -196,6 +235,7 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
     state.nextPageIndexToLoad = page.nextPageIndex;
 
     _scannedPageCount++;
+    _pageCountSinceUserAction++;
     run.pageCount++;
 
     /// If local block rules hit all galleries, one is kept as a placeholder
@@ -206,13 +246,16 @@ mixin FilterScanLogicMixin on OldBasePageLogic, ClientFilterLogicMixin {
       if (state.galleries.isEmpty) {
         state.loadingState = LoadingState.noData;
 
-        /// tap to start over
+        /// tap to start over, as a new list
+        state.prevPageIndexToLoad = null;
         state.nextPageIndexToLoad = 0;
+        _scannedPageCount = 0;
+        _isFirstPageOfList = true;
       } else {
         state.loadingState = LoadingState.noMore;
       }
     } else if (clientFilter.isActive && run.matchCount < minMatchesPerLoad) {
-      if (run.pageCount >= maxPagesPerLoad || _enrichmentRefused) {
+      if (run.pageCount >= maxPagesPerLoad || _pageCountSinceUserAction >= maxPagesPerLoad || _enrichmentRefused) {
         state.loadingState = LoadingState.noData;
         _pausedPageCount = _scannedPageCount;
       } else {
