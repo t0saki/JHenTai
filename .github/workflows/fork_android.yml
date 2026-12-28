@@ -19,6 +19,10 @@ concurrency:
 env:
   FLUTTER_VERSION: 3.44.8 # keep in sync with build_publish.yml
   EXPECTED_APP_ID: top.jtmonster.jhentai.fork
+  # The built-in cover model of the recommender: weights are kept out of the repository, see assets/fork/cover/README.md
+  COVER_MODEL: assets/fork/cover/anime_ages_mnv3_384.onnx
+  COVER_MODEL_TAG: fork-assets-1
+  COVER_MODEL_SHA256: 6b0f7843db36cc74b207276886ce7042488f24a0196cbf9ecaf6ad8041dbe72f
 
 jobs:
   build:
@@ -43,6 +47,13 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
+
+      - name: Fetch cover model
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$COVER_MODEL" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${COVER_MODEL_TAG}/$(basename "$COVER_MODEL")"
+          echo "${COVER_MODEL_SHA256}  ${COVER_MODEL}" | sha256sum -c -
 
       - name: Flutter Pub Get
         run: flutter pub get
@@ -96,6 +107,15 @@ jobs:
             echo "::error::package id is not ${EXPECTED_APP_ID}"
             exit 1
           fi
+          # The cover model and its runtime are easy to lose without the build failing
+          unzip -l "$APK" > "$RUNNER_TEMP/files.txt"
+          for FILE in "assets/flutter_assets/${COVER_MODEL}" lib/arm64-v8a/libonnxruntime.so; do
+            if ! grep -qF "$FILE" "$RUNNER_TEMP/files.txt"; then
+              echo "::error::${FILE} is not in the APK"
+              exit 1
+            fi
+          done
+          ls -l "$APK"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
