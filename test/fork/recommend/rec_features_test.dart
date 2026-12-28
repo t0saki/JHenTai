@@ -66,5 +66,10 @@ void main() {
 
     item = RecItem.fromBackgroundJson({'g': 5, 'c': 'Manga', 'n': 20, 't': 'T', 'p': 123, 'x': []});
     expect([item.uploader, item.titleJpn, item.rootGid], [null, '', null]);
+
+    /// As in rows from gdata, or the feature would only exist on background rows
+    item = RecItem.fromBackgroundJson({'g': 5, 'c': 'Manga', 'n': 20, 'u': '(Disowned)', 't': 'T', 'p': 123, 'x': []});
+    expect(item.uploader, isNull);
+    expect(extractFeatures(item).where((feature) => feature.startsWith('u:')), isEmpty);
   });
 }

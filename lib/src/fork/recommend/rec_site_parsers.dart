@@ -126,7 +126,7 @@ RecGallery? _parseGdataEntry(dynamic entry) {
       title: unescapeHtml(entry['title']?.toString() ?? ''),
       titleJpn: unescapeHtml(entry['title_jpn']?.toString() ?? ''),
       category: category,
-      uploader: uploader == '(Disowned)' ? null : uploader,
+      uploader: uploader == RecItem.disownedUploader ? null : uploader,
       posted: _parseInt(entry['posted']) ?? 0,
       pages: _parseInt(entry['filecount']) ?? 0,
       tags: tags.whereType<String>().map(RecItem.normalizeTag).toList(),

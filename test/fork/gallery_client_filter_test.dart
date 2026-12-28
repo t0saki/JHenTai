@@ -118,9 +118,14 @@ void main() {
       expect(matchesKeyword('-female:netorare -male:yuri', gallery), isTrue);
     });
 
-    test('prefix by default, whole key with a trailing dollar', () {
+    test('start of any word by default, whole key with a trailing dollar', () {
       expect(matchesKeyword('female:big', gallery), isTrue);
-      expect(matchesKeyword('female:breasts', gallery), isFalse);
+      expect(matchesKeyword('female:breasts', gallery), isTrue);
+      expect(matchesKeyword('female:brea', gallery), isTrue);
+      expect(matchesKeyword('female:reasts', gallery), isFalse);
+      expect(matchesKeyword('female:"g breasts"', gallery), isFalse);
+      expect(matchesKeyword('-female:breasts', gallery), isFalse);
+      expect(matchesKeyword(r'female:breasts$', gallery), isFalse);
       expect(matchesKeyword(r'female:big$', gallery), isFalse);
       expect(matchesKeyword(r'female:"big breasts$"', gallery), isTrue);
       expect(matchesKeyword(r'female:"big breasts"$', gallery), isTrue);
@@ -155,9 +160,19 @@ void main() {
       expect(matchesKeyword('ZERO', gallery), isTrue);
       expect(matchesKeyword('re:zero', gallery), isTrue);
       expect(matchesKeyword('yuri', gallery), isTrue);
-      expect(matchesKeyword('breasts', gallery), isFalse);
+      expect(matchesKeyword('breasts', gallery), isTrue);
+      expect(matchesKeyword('reasts', gallery), isFalse);
       expect(matchesKeyword(r'big$', gallery), isFalse);
       expect(matchesKeyword('-summer', gallery), isFalse);
+    });
+
+    test('a trailing dollar without namespace only finds whole tags, never titles', () {
+      expect(matchesKeyword('summer', gallery), isTrue);
+      expect(matchesKeyword(r'summer$', gallery), isFalse);
+      expect(matchesKeyword(r'-summer$', gallery), isTrue);
+      expect(matchesKeyword(r'yuri$', gallery), isTrue);
+      expect(matchesKeyword(r'"big breasts$"', gallery), isTrue);
+      expect(matchesKeyword(r'breasts$', gallery), isFalse);
     });
 
     test('terms without namespace match anywhere in a title but not in the middle of a tag, as the site does', () {

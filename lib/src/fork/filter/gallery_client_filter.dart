@@ -141,7 +141,7 @@ class GalleryFilterTerm {
   /// Lower-cased
   final String key;
 
-  /// Whether a tag must equal [key] instead of starting with it
+  /// Whether a tag must equal [key] instead of having a word that starts with it
   final bool exact;
 
   /// Whether [key] was followed by a wildcard. Only makes a difference for uploaders, other keys match by prefix anyway.
@@ -209,6 +209,11 @@ class GalleryFilterTerm {
       return g.tags[namespace]?.any(_matchesTagKey) ?? false;
     }
 
+    /// A key with a trailing dollar only stands for a whole tag: the site finds no title with it
+    if (exact) {
+      return g.tags.values.any((tags) => tags.any(_matchesTagKey));
+    }
+
     return _matchesTitle(g) ||
         g.tags.values.any((tags) => tags.any((tag) => _matchesTagKey(tag) || (tag.tagData.tagName?.toLowerCase().contains(key) ?? false)));
   }
@@ -216,8 +221,9 @@ class GalleryFilterTerm {
   /// Anywhere, even in the middle of a word, as the site does
   bool _matchesTitle(Gallery g) => g.title.toLowerCase().contains(key);
 
+  /// Without a dollar the key may begin at any word of the tag, as on the site: 'breasts' finds 'big breasts', 'reasts' doesn't
   bool _matchesTagKey(GalleryTag tag) {
     String tagKey = tag.tagData.key.toLowerCase();
-    return exact ? tagKey == key : tagKey.startsWith(key);
+    return exact ? tagKey == key : tagKey.startsWith(key) || tagKey.contains(' $key');
   }
 }

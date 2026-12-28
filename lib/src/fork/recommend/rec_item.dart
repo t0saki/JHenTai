@@ -38,13 +38,16 @@ class RecItem {
       title: json['t'] as String? ?? '',
       titleJpn: json['j'] as String? ?? '',
       category: json['c'] as String? ?? '',
-      uploader: json['u'] as String?,
+      uploader: json['u'] == disownedUploader ? null : json['u'] as String?,
       posted: json['p'] as int? ?? 0,
       pages: json['n'] as int? ?? 0,
       tags: [for (dynamic tag in json['x'] as List? ?? const []) normalizeTag(tag as String)],
       rootGid: json['r'] as int?,
     );
   }
+
+  /// What the site shows for a gallery its uploader gave up. Not a person, so not a feature.
+  static const String disownedUploader = '(Disowned)';
 
   static String normalizeTag(String tag) => tag.contains(':') ? tag : 'temp:$tag';
 }
