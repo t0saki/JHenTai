@@ -51,6 +51,11 @@ class SettingPage extends StatelessWidget {
               onTap: () => toRoute(Routes.settingPrefix + 'preference'),
             ),
             ListTile(
+              leading: const Icon(Icons.recommend),
+              title: Text('recommend'.tr),
+              onTap: () => toRoute(Routes.settingRecommend),
+            ),
+            ListTile(
               leading: const Icon(Icons.wifi),
               title: Text('network'.tr),
               onTap: () => toRoute(Routes.settingPrefix + 'network'),

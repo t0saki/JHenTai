@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_page.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_page_logic.dart';
 import 'package:jhentai/src/pages/download/download_base_page.dart';
 import 'package:jhentai/src/pages/gallery/simple/gallery_page_logic.dart';
 import 'package:jhentai/src/pages/history/history_page.dart';
@@ -62,6 +64,15 @@ class DesktopLayoutPageState with DoubleTapToRefreshStateMixin {
         unselectedIcon: const Icon(Icons.whatshot_outlined),
         page: () => const PopularPage(),
         scrollController: () => Get.find<PopularPageLogic>().state.scrollController,
+        shouldRender: false,
+      ),
+      TabBarIcon(
+        name: TabBarIconNameEnum.recommend,
+        routeName: Routes.recommend,
+        selectedIcon: const Icon(Icons.recommend),
+        unselectedIcon: const Icon(Icons.recommend_outlined),
+        page: () => const RecommendPage(),
+        scrollController: () => Get.find<RecommendPageLogic>().state.scrollController,
         shouldRender: false,
       ),
       TabBarIcon(

@@ -275,6 +275,8 @@ void main() {
       expect(requests, hasLength(RecConstants.maxAttemptsPerRequest));
       expect([service.phase, service.lastErrorReason, service.isRunning], [RecPhase.error, RecStopReason.network, false]);
       expect(service.lastError, contains('offline'));
+      await service.reloadState();
+      expect(service.phase, RecPhase.error);
       expect(await kv(RecKvKeys.lastRefreshAt), lastRefreshAt);
 
       onRequest = (_) {};
@@ -659,6 +661,25 @@ void main() {
   });
 
   group('reset and account', () {
+    test('what a page shows is obsolete after a reset, a new feed or another account, but not after a refresh', () async {
+      int resets = 0;
+      service.addListenerId(RecommendService.resetId, () => resets++);
+      await syncInitially();
+      await service.refresh();
+      await service.onFavoriteChanged(20001, 'token20001', favIndex: 0);
+      expect(resets, 0);
+
+      expect(await service.changeFeed(RecommendService.defaultFeed()), isFalse);
+      expect(resets, 0);
+      expect(await service.changeFeed(SearchConfig(keyword: 'language:japanese')), isTrue);
+      expect(resets, 1);
+      await service.resetAll();
+      expect(resets, 2);
+      member = 2;
+      await service.onAccountChanged();
+      expect(resets, 3);
+    });
+
     test('resetAll deletes everything but the cooldown and needs a new initial sync', () async {
       await syncInitially();
       await service.recordHHDownload(5, 'org');

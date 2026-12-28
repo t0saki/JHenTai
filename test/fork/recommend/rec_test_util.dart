@@ -51,8 +51,16 @@ RecItem buildItem(
   );
 }
 
-RecGallery buildRecGallery(int gid, {int fetchedAt = 100, String category = 'Doujinshi', String thumb = '', int posted = 0, List<String> tags = const []}) {
-  return RecGallery(item: buildItem(gid, category: category, posted: posted, tags: tags), thumb: thumb, fetchedAt: fetchedAt);
+RecGallery buildRecGallery(
+  int gid, {
+  int fetchedAt = 100,
+  String title = '',
+  String category = 'Doujinshi',
+  String thumb = '',
+  int posted = 0,
+  List<String> tags = const [],
+}) {
+  return RecGallery(item: buildItem(gid, title: title, category: category, posted: posted, tags: tags), thumb: thumb, fetchedAt: fetchedAt);
 }
 
 Uint8List encodeBackground(List<Map<String, dynamic>> rows) => Uint8List.fromList(gzip.encode(utf8.encode(rows.map(jsonEncode).join('\n'))));

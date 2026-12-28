@@ -115,6 +115,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   /// [buildRanking] may return something else now
   static const String rankingId = 'recommendRankingId';
 
+  /// What was built from [buildRanking] before is obsolete: other account, other feed, or everything was deleted
+  static const String resetId = 'recommendResetId';
+
   /// Sub key of [ConfigEnum.searchConfig], under which the page finds the feed as well
   static const String feedConfigKey = 'RecommendPageLogic';
 
@@ -225,7 +228,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
       super.update(ids, condition);
     } else if (condition) {
       super.refresh();
-      super.update([statusId, statsId, rankingId]);
+      super.update([statusId, statsId, rankingId, resetId]);
     }
   }
 
@@ -274,7 +277,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     cancel();
     await _exclusively(() => _wipe(_memberId()));
     await _loadState();
-    update([rankingId]);
+    update([rankingId, resetId]);
   }
 
   /// Runs once after the app start
@@ -590,26 +593,28 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   }
 
   /// Saves an edited feed and drops what belongs to the previous one. Then call [refresh]: a run under way starts over with the new feed.
-  Future<void> changeFeed(SearchConfig feed) async {
+  /// Returns false if it asks the site for the same as before.
+  Future<bool> changeFeed(SearchConfig feed) async {
     String previous = RecFeedCrawl.signatureOf(await loadFeed());
     await localConfigService.write(configKey: ConfigEnum.searchConfig, subConfigKey: feedConfigKey, value: jsonEncode(feed));
     SearchConfig current = await loadFeed();
     if (RecFeedCrawl.signatureOf(current) == previous) {
-      return;
+      return false;
     }
     _feedGeneration++;
 
     try {
       if (await _ensureAccount() == null) {
-        return;
+        return true;
       }
       await _feedCrawl.switchFeed(current);
       await _readStats();
-      update([rankingId]);
+      update([rankingId, resetId]);
     } catch (e, s) {
       /// The next crawl notices the change by itself
       log.error('Switch the feed of the recommender failed', e, s);
     }
+    return true;
   }
 
   // ---------------------------------------------------------------- ranking
@@ -760,7 +765,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     }
     try {
       await _loadState();
-      update([rankingId]);
+      update([rankingId, resetId]);
     } catch (e, s) {
       log.error('Switch the account of the recommender failed', e, s);
     }
@@ -826,12 +831,19 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     return _model;
   }
 
+  /// Reads [stats], [modelMeta] and [cooldownUntil] again. They are empty until this was done once after the app start.
+  Future<void> reloadState() => _loadState();
+
   Future<void> _loadState() async {
     await _ensureAccount();
     await _readCooldown();
     await _readStats();
     if (!isRunning) {
-      _phase = cooldownUntil != null ? RecPhase.coolingDown : RecPhase.idle;
+      _phase = cooldownUntil != null
+          ? RecPhase.coolingDown
+          : lastError != null
+              ? RecPhase.error
+              : RecPhase.idle;
       update([statusId]);
     }
   }

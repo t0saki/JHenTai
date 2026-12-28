@@ -10,6 +10,9 @@ enum TabBarIconNameEnum {
   history,
   download,
   setting,
+
+  /// persisted by index, keep it last
+  recommend,
 }
 
 class TabBarIcon {

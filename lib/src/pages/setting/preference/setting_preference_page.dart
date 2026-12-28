@@ -180,6 +180,10 @@ class SettingPreferencePage extends StatelessWidget {
             value: TabBarIconNameEnum.popular,
           ),
           DropdownMenuItem(
+            child: Text(TabBarIconNameEnum.recommend.name.tr),
+            value: TabBarIconNameEnum.recommend,
+          ),
+          DropdownMenuItem(
             child: Text(TabBarIconNameEnum.ranklist.name.tr),
             value: TabBarIconNameEnum.ranklist,
           ),

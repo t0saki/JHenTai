@@ -13,6 +13,7 @@ class SettingPageListStylePage extends StatelessWidget {
     PageListStyleItem(name: 'search'.tr, route: Routes.desktopSearch, show: () => styleSetting.isInDesktopLayout),
     PageListStyleItem(name: 'search'.tr, route: Routes.mobileV2Search, show: () => styleSetting.isInMobileLayout || styleSetting.isInTabletLayout),
     PageListStyleItem(name: 'popular'.tr, route: Routes.popular, show: () => true),
+    PageListStyleItem(name: 'recommend'.tr, route: Routes.recommend, show: () => true),
     PageListStyleItem(name: 'ranklist'.tr, route: Routes.ranklist, show: () => true),
     PageListStyleItem(name: 'favorite'.tr, route: Routes.favorite, show: () => true),
     PageListStyleItem(name: 'watched'.tr, route: Routes.watched, show: () => true),

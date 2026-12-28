@@ -1,5 +1,7 @@
 import 'package:get/get.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_page.dart';
+import 'package:jhentai/src/fork/recommend/page/setting_recommend_page.dart';
 import 'package:jhentai/src/pages/details/details_page.dart';
 import 'package:jhentai/src/pages/details/thumbnails/thumbnails_page.dart';
 import 'package:jhentai/src/pages/download/download_base_page.dart';
@@ -73,6 +75,7 @@ class Routes {
   static const String gallery = "/gallery";
   static const String dashboard = "/dashboard";
   static const String popular = "/popular";
+  static const String recommend = "/recommend";
   static const String ranklist = "/ranklist";
   static const String favorite = "/favorite";
   static const String watched = "/watched";
@@ -103,6 +106,7 @@ class Routes {
   static const String settingFrameRate = "/setting_advanced/frameRate";
   static const String settingPerformance = "/setting_performance";
   static const String settingMouseWheel = "/setting_mouse_wheel";
+  static const String settingRecommend = "/setting_recommend";
   static const String settingCloud = "/setting_cloud";
   static const String settingSecurity = "/setting_security";
   static const String settingAbout = "/setting_about";
@@ -198,6 +202,12 @@ class Routes {
     EHPage(
       name: popular,
       page: () => PopularPage(showTitle: true, name: 'popular'.tr),
+      transition: defaultTransition,
+      side: Side.left,
+    ),
+    EHPage(
+      name: recommend,
+      page: () => RecommendPage(showTitle: true, name: 'recommend'.tr),
       transition: defaultTransition,
       side: Side.left,
     ),
@@ -328,6 +338,11 @@ class Routes {
     EHPage(
       name: settingMouseWheel,
       page: () => const SettingMouseWheelPage().withEscOrFifthButton2BackRightRoute(),
+      transition: defaultTransition,
+    ),
+    EHPage(
+      name: settingRecommend,
+      page: () => const SettingRecommendPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_page.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_page_logic.dart';
 import 'package:jhentai/src/pages/gallery/dashboard/dashboard_page_logic.dart';
 import 'package:jhentai/src/pages/gallery/dashboard/simple/simple_dashboard_page_logic.dart';
 import 'package:jhentai/src/pages/search/mobile_v2/search_page_mobile_v2.dart';
@@ -66,6 +68,15 @@ class MobileLayoutPageV2State with DoubleTapToRefreshStateMixin {
         unselectedIcon: const Icon(Icons.whatshot_outlined),
         page: () => PopularPage(showMenuButton: true, showTitle: true, name: 'popular'.tr),
         scrollController: () => Get.find<PopularPageLogic>().scroll2TopState.scrollController,
+        shouldRender: false,
+      ),
+      TabBarIcon(
+        name: TabBarIconNameEnum.recommend,
+        routeName: Routes.recommend,
+        selectedIcon: const Icon(Icons.recommend),
+        unselectedIcon: const Icon(Icons.recommend_outlined),
+        page: () => RecommendPage(showMenuButton: true, showTitle: true, name: 'recommend'.tr),
+        scrollController: () => Get.find<RecommendPageLogic>().scroll2TopState.scrollController,
         shouldRender: false,
       ),
       TabBarIcon(

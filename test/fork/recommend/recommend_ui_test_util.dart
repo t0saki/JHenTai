@@ -1,0 +1,213 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
+import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
+import 'package:jhentai/src/fork/recommend/recommend_service.dart';
+import 'package:jhentai/src/l18n/locale_text.dart';
+import 'package:jhentai/src/model/jh_layout.dart';
+import 'package:jhentai/src/model/search_config.dart';
+import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/setting/style_setting.dart';
+import 'package:jhentai/src/setting/user_setting.dart';
+
+import '../filter_test_util.dart';
+import 'rec_test_util.dart';
+
+/// Files can't be written in the fake time of widget tests
+class _SilentLog extends LogService {
+  final List<Object> errors = [];
+
+  @override
+  void debug(Object msg, [bool withStack = false]) {}
+
+  @override
+  void info(Object msg, [bool withStack = false]) {}
+
+  @override
+  void warning(Object msg, [Object? error, bool withStack = false]) {}
+
+  @override
+  void error(Object msg, [Object? error, StackTrace? stackTrace]) => errors.add('$msg: $error');
+}
+
+const RecModelMeta testModelMeta = RecModelMeta(version: 3, trainedAt: 1798400000, nPos: 19000, nNeg: 57000, nFeatures: 61741, durationMs: 4000);
+
+/// No database and no network. Runs end when the test calls [endRun].
+class FakeRecommendService extends RecommendService {
+  final List<String> calls = [];
+
+  @override
+  RecPhase phase = RecPhase.idle;
+  @override
+  RecSyncProgress? progress;
+  @override
+  bool isRunning = false;
+  @override
+  String? lastError;
+  @override
+  int? cooldownUntil;
+  @override
+  RecStats stats = const RecStats();
+  @override
+  RecModelMeta? modelMeta;
+
+  List<RecRankedGallery> ranking = [];
+  Object? rankingError;
+  RecExplanation? explanation;
+  bool isDismissStored = true;
+  ({List<RecFeatureWeight> positive, List<RecFeatureWeight> negative}) features = (positive: [], negative: []);
+
+  /// What a run that doesn't start or ends at once returns
+  RecRunResult result = RecRunResult.completed;
+
+  void _begin(String call) {
+    calls.add(call);
+    isRunning = true;
+    update([RecommendService.statusId]);
+  }
+
+  void endRun({List<RecRankedGallery>? newRanking}) {
+    if (newRanking != null) {
+      ranking = newRanking;
+      update([RecommendService.rankingId]);
+    }
+    isRunning = false;
+    update([RecommendService.statusId]);
+  }
+
+  /// Ready to recommend, ranked by position
+  void setUpSynced(int count) {
+    stats = RecStats(favorites: 19000, trainableFavorites: 19000, siteFavorites: 19193, candidates: count, favoritesSyncedAt: 1798300000);
+    modelMeta = testModelMeta;
+    ranking = buildTestRanking(count);
+  }
+
+  @override
+  Future<void> reloadState() async {}
+
+  @override
+  Future<List<RecRankedGallery>> buildRanking() async {
+    calls.add('buildRanking');
+    if (rankingError != null) {
+      throw rankingError!;
+    }
+    return List.of(ranking);
+  }
+
+  @override
+  Future<RecRunResult> refresh({bool manual = false}) async {
+    calls.add('refresh($manual)');
+    return result;
+  }
+
+  @override
+  Future<RecRunResult> startInitialSync() async {
+    _begin('startInitialSync');
+    return RecRunResult.completed;
+  }
+
+  @override
+  Future<RecRunResult> fullResyncFavorites() async {
+    calls.add('fullResyncFavorites');
+    return result;
+  }
+
+  @override
+  Future<RecRunResult> retrain() async {
+    calls.add('retrain');
+    return result;
+  }
+
+  @override
+  void cancel() => calls.add('cancel');
+
+  @override
+  Future<void> resetAll() async => calls.add('resetAll');
+
+  @override
+  Future<bool> changeFeed(SearchConfig feed) async {
+    calls.add('changeFeed(${feed.keyword}, manga: ${feed.includeManga})');
+    return true;
+  }
+
+  @override
+  Future<RecExplanation?> explain(int gid) async => explanation;
+
+  @override
+  Future<({List<RecFeatureWeight> positive, List<RecFeatureWeight> negative})> topFeatures({int positive = 40, int negative = 15}) async => features;
+
+  @override
+  Future<bool> dismiss(int gid) async {
+    calls.add('dismiss($gid)');
+    return isDismissStored;
+  }
+
+  @override
+  Future<void> markOpened(int gid) async => calls.add('markOpened($gid)');
+}
+
+/// With 5 digits, which makes the tokens valid ones
+const int testGidBase = 10000;
+
+/// Best first. The gids are [testGidBase] + number, the titles 'Gallery <number>'.
+List<RecRankedGallery> buildTestRanking(int count, {int from = 1}) {
+  return [
+    for (int number = from; number < from + count; number++)
+      (
+        gallery: buildRecGallery(testGidBase + number, title: 'Gallery $number', posted: 1798300000, tags: ['artist:someone', 'language:chinese']),
+        score: 1.0 - number,
+        display: 1.0 - number,
+      ),
+  ];
+}
+
+/// Replaces [recommendService] and everything else the pages need for every test
+FakeRecommendService Function() setUpRecommendUi() {
+  setUpWithoutDatabase();
+
+  late FakeRecommendService service;
+  RecommendService originalService = recommendService;
+  LayoutMode originalLayout = styleSetting.actualLayout;
+  LogService originalLog = log;
+
+  setUp(() {
+    log = _SilentLog();
+    recommendService = service = FakeRecommendService();
+    userSetting = UserSetting();
+    userSetting.ipbMemberId.value = 1;
+    Get.put(ReadProgressService());
+    styleSetting.listMode.value = ListMode.listWithoutTags;
+    styleSetting.actualLayout = LayoutMode.mobileV2;
+  });
+  tearDown(() {
+    log = originalLog;
+    recommendService = originalService;
+    styleSetting.actualLayout = originalLayout;
+    userSetting = UserSetting();
+    Get.reset();
+  });
+  return () => service;
+}
+
+Future<void> pumpRecommendUi(WidgetTester tester, Widget page) async {
+  await tester.pumpWidget(GetMaterialApp(
+    translations: LocaleText(),
+    locale: const Locale('zh', 'CN'),
+    home: page,
+    getPages: [
+      GetPage(name: Routes.details, page: () => const Text('details page')),
+      GetPage(name: Routes.mobileV2Search, page: () => const Text('search page')),
+    ],
+  ));
+  await settle(tester);
+}
+
+/// Loading animations never end, [WidgetTester.pumpAndSettle] would time out
+Future<void> settle(WidgetTester tester) async {
+  for (int i = 0; i < 10; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
