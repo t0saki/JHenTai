@@ -2,6 +2,7 @@ import 'package:flutter/rendering.dart';
 import 'package:animate_do/animate_do.dart';
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart';
+import 'package:drift/drift.dart' as drift show Value;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -55,6 +56,9 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
   OverlayEntry? overlayEntry;
   FocusNode focusNode = FocusNode();
   bool isDoubleBackspace = false;
+
+  /// Server side ignores most params in these pages, only show what can be filtered on the device
+  bool get isClientFiltered => searchConfig.searchType == SearchType.popular || searchConfig.searchType == SearchType.ranklist;
 
   @override
   void initState() {
@@ -139,6 +143,18 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
                 _buildFavoriteTags().marginOnly(top: 20),
                 _buildKeywordTextField().marginOnly(top: 20),
                 _buildFavoriteHint().marginOnly(top: 8),
+              ],
+            )
+          else if (isClientFiltered)
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildClientFilterHint().marginOnly(top: 8),
+                _buildCategoryTags().marginOnly(top: 12),
+                _buildKeywordTextField().marginOnly(top: 12),
+                _buildLanguageSelector().marginOnly(top: 20),
+                _buildPageRangeSelector(),
+                _buildRatingSelector(),
               ],
             )
           else
@@ -284,6 +300,17 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
     );
   }
 
+  Widget _buildClientFilterHint() {
+    return Text(
+      'clientFilterHint'.tr,
+      style: TextStyle(
+        fontSize: 12,
+        height: 1.6,
+        color: UIConfig.searchConfigDialogHintTextColor,
+      ),
+    );
+  }
+
   OverlayEntry _buildSuggestions(String keyword) {
     return OverlayEntry(
       builder: (BuildContext overlayContext) => UnconstrainedBox(
@@ -307,10 +334,10 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
                 scrollController: _suggestionScrollController,
                 currentKeyword: keyword,
                 suggestions: suggestions,
-                onTapSuggestion: (TagData tagData) {
+                onTapSuggestion: (TagAutoCompletionMatch match) {
                   hideSuggestions();
                   searchConfig.keyword = '';
-                  addSearchTag(tagData);
+                  addSearchTag(tagDataWithOperator(match));
                 },
               ),
             ).fadeIn(),
@@ -537,7 +564,7 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
         items: [
           DropdownMenuItem(child: Text('nope'.tr), value: null),
           ...LocaleConsts.language2Abbreviation.keys
-              .where((language) => language != 'japanese')
+              .where((language) => isClientFiltered || language != 'japanese')
               .map((language) => DropdownMenuItem(child: Text(language.capitalizeFirst!), value: language))
               .toList(),
         ],
@@ -839,10 +866,21 @@ class _EHSearchConfigDialogState extends State<EHSearchConfigDialog> {
   }
 }
 
+/// Keeps the operator in the namespace, so that [SearchConfig.computeTagKeywords] puts it in front of the whole term
+TagData tagDataWithOperator(TagAutoCompletionMatch match) {
+  if (match.operator == null) {
+    return match.tagData;
+  }
+  return match.tagData.copyWith(
+    namespace: '${match.operator}${match.tagData.namespace}',
+    translatedNamespace: drift.Value('${match.operator}${match.tagData.translatedNamespace ?? match.tagData.namespace}'),
+  );
+}
+
 class SearchSuggestionList extends StatelessWidget {
   final String currentKeyword;
   final List<TagAutoCompletionMatch> suggestions;
-  final ValueChanged<TagData> onTapSuggestion;
+  final ValueChanged<TagAutoCompletionMatch> onTapSuggestion;
   final ScrollController scrollController;
 
   const SearchSuggestionList({
@@ -885,7 +923,7 @@ class SearchSuggestionList extends StatelessWidget {
                       const TextStyle(fontSize: UIConfig.searchDialogSuggestionSubTitleTextSize, color: UIConfig.searchPageSuggestionHighlightColor),
                       singleLine: true,
                     ),
-              onTap: () => onTapSuggestion(suggestions[index].tagData),
+              onTap: () => onTapSuggestion(suggestions[index]),
             ),
           );
         },

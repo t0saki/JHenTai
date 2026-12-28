@@ -129,10 +129,14 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState> extend
             log.info('CenterStatusIndicator noDataTapCallback => loadMore');
             logic.loadMore();
           },
+          noDataWidget: buildNoDataWidget(),
         ),
       ),
     );
   }
+
+  /// null for the default text
+  Widget? buildNoDataWidget() => null;
 
   Widget buildPullDownIndicator() {
     return CupertinoSliverRefreshControl(
@@ -155,6 +159,7 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState> extend
               log.info('LoadMoreIndicator errorTapCallback => loadMore');
               logic.loadMore();
             },
+            noDataWidget: buildNoDataWidget(),
           ),
         ),
       ),

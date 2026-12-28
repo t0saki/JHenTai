@@ -8,6 +8,9 @@ enum SearchType {
   favorite,
   watched,
   history,
+
+  /// persisted by index, keep it last
+  ranklist,
 }
 
 @JsonSerializable()
@@ -138,11 +141,22 @@ class SearchConfig {
         return EHConsts.EWatched;
       case SearchType.history:
         return '';
+      case SearchType.ranklist:
+        return EHConsts.ERanklist;
     }
   }
 
   /// search params
   Map<String, dynamic> toQueryParameters() {
+    /// server side ignores any other param, the rest is filtered on the device
+    if (searchType == SearchType.popular) {
+      int fCats = _computeFCats();
+      return {if (fCats > 0) 'f_cats': fCats};
+    }
+    if (searchType == SearchType.ranklist) {
+      return {};
+    }
+
     Map<String, dynamic> params = {};
 
     if (keyword != null || (tags?.isNotEmpty ?? false)) {

@@ -419,18 +419,23 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       _cleanDuplicateGallery(galleries);
     }
 
+    await applyClientFilter(galleries);
+
     await _translateGalleryTagsIfNeeded(galleries);
 
     List<Gallery> filteredGalleries = await _filterByBlockingRules(galleries);
 
     if (preferenceSetting.preloadGalleryCover.isTrue) {
-      for (Gallery gallery in galleries) {
+      for (Gallery gallery in filteredGalleries) {
         getNetworkImageData(gallery.cover.url, useCache: true);
       }
     }
 
     return filteredGalleries;
   }
+
+  /// for subclass to remove galleries which don't match [state.searchConfig] if server side can't do it, modify [galleries] in place
+  Future<void> applyClientFilter(List<Gallery> galleries) async {}
 
   /// deal with the first and last page
   void _cleanDuplicateGallery(List<Gallery> newGalleries) {

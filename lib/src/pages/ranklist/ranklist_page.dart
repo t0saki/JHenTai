@@ -15,6 +15,7 @@ class RanklistPage extends BasePage {
           showMenuButton: showMenuButton,
           showTitle: showTitle,
           showJumpButton: true,
+          showFilterButton: true,
           showScroll2TopButton: showScroll2TopButton,
         );
 
@@ -23,6 +24,16 @@ class RanklistPage extends BasePage {
 
   @override
   RanklistPageState get state => Get.find<RanklistPageLogic>().state;
+
+  /// Not enough galleries matched the filter, only continue when user asks for it
+  @override
+  Widget? buildNoDataWidget() {
+    int? pausedPageCount = logic.pausedPageCount;
+    if (pausedPageCount == null) {
+      return null;
+    }
+    return TextButton(onPressed: logic.loadMore, child: Text('filterScanPaused'.trArgs([pausedPageCount.toString()])));
+  }
 
   @override
   AppBar? buildAppBar(BuildContext context) {
