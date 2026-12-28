@@ -1,0 +1,885 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
+import 'package:get/get.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/fork/recommend/rec_background.dart';
+import 'package:jhentai/src/fork/recommend/rec_constants.dart';
+import 'package:jhentai/src/fork/recommend/rec_dao.dart';
+import 'package:jhentai/src/fork/recommend/rec_favorite_sync.dart';
+import 'package:jhentai/src/fork/recommend/rec_features.dart';
+import 'package:jhentai/src/fork/recommend/rec_feed_crawl.dart';
+import 'package:jhentai/src/fork/recommend/rec_gallery_convert.dart';
+import 'package:jhentai/src/fork/recommend/rec_item.dart';
+import 'package:jhentai/src/fork/recommend/rec_metadata_sync.dart';
+import 'package:jhentai/src/fork/recommend/rec_request_gate.dart';
+import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
+import 'package:jhentai/src/fork/recommend/rec_site_api.dart';
+import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
+import 'package:jhentai/src/fork/recommend/rec_training_set.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
+import 'package:jhentai/src/model/gallery.dart';
+import 'package:jhentai/src/model/search_config.dart';
+import 'package:jhentai/src/network/eh_request.dart';
+import 'package:jhentai/src/service/jh_service.dart';
+import 'package:jhentai/src/service/local_block_rule_service.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
+import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/setting/user_setting.dart';
+
+RecommendService recommendService = RecommendService();
+
+enum RecPhase { idle, syncingFavorites, crawlingFeed, fetchingMetadata, training, scoring, coolingDown, error }
+
+/// How a run ended
+enum RecRunResult {
+  completed,
+
+  /// By [RecommendService.cancel], a logout or a reset. What was stored stays valid.
+  cancelled,
+
+  /// See [RecommendService.lastError]
+  failed,
+
+  /// The site refuses requests until [RecommendService.cooldownUntil]
+  coolingDown,
+  notLoggedIn,
+
+  /// The first sync takes half an hour of requests, only [RecommendService.startInitialSync] begins it
+  needsInitialSync,
+
+  /// Fewer than [RecConstants.minPositives] favorites with metadata, nothing was trained
+  notEnoughFavorites,
+
+  /// Another run is under way, this one didn't start
+  busy,
+}
+
+/// What the status block shows. Times are unix seconds.
+class RecStats {
+  /// Synced favorites, and how many of them have metadata
+  final int favorites;
+  final int trainableFavorites;
+
+  /// Number of favorites according to the site, null when unknown
+  final int? siteFavorites;
+
+  /// Galleries that can be shown, with or without a score
+  final int candidates;
+
+  /// Favorites and candidates gdata is still to be asked for
+  final int missingMetadata;
+
+  /// Null before the first full sync
+  final int? favoritesSyncedAt;
+
+  /// Whether a full favorites walk is under way or due, the next refresh goes on with it
+  final bool isFavoriteWalkPending;
+  final int? lastRefreshAt;
+
+  const RecStats({
+    this.favorites = 0,
+    this.trainableFavorites = 0,
+    this.siteFavorites,
+    this.candidates = 0,
+    this.missingMetadata = 0,
+    this.favoritesSyncedAt,
+    this.isFavoriteWalkPending = false,
+    this.lastRefreshAt,
+  });
+
+  bool get isInitialSyncDone => favoritesSyncedAt != null;
+}
+
+/// [display] is the value the list is ordered by: [score] plus the bonus for new uploads
+typedef RecRankedGallery = ({RecGallery gallery, double score, double display});
+
+typedef RecExplanation = ({double score, List<RecFeatureWeight> positive, List<RecFeatureWeight> negative});
+
+typedef RecTrainer = Future<TrainingOutput> Function(TrainingInput input);
+
+/// Runs the recommender: decides when to sync, train and score, and answers what the pages ask.
+///
+/// Everything that takes long or changes the data as a whole is a run, there is at most one at a time. Everything belongs to one account:
+/// methods wait until the data of another one is wiped.
+class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
+  /// [phase], [progress], [isRunning], [lastError], [cooldownUntil]
+  static const String statusId = 'recommendStatusId';
+
+  /// [stats], [modelMeta]
+  static const String statsId = 'recommendStatsId';
+
+  /// [buildRanking] may return something else now
+  static const String rankingId = 'recommendRankingId';
+
+  /// Sub key of [ConfigEnum.searchConfig], under which the page finds the feed as well
+  static const String feedConfigKey = 'RecommendPageLogic';
+
+  static const int _rankingChunk = 500;
+
+  final RecDao _dao;
+  final RecRequestGate _gate;
+  final RecFavoriteSync _favoriteSync;
+  final RecMetadataSync _metadataSync;
+  final RecFeedCrawl _feedCrawl;
+  final int? Function() _memberId;
+  final Future<Uint8List> Function() _loadBackground;
+  final RecTrainer _train;
+  final Duration _autoRefreshDelay;
+
+  RecPhase _phase = RecPhase.idle;
+  RecSyncProgress? _progress;
+  String? _lastError;
+  RecStopReason? _lastErrorReason;
+  int? _cooldownUntil;
+  RecStats _stats = const RecStats();
+  RecModelMeta? _modelMeta;
+  RecModel? _model;
+
+  Future<RecRunResult>? _running;
+  RecCancelToken? _cancelToken;
+
+  /// The account the current run works for
+  int? _runMember;
+
+  /// The account [_dao] is known to belong to
+  int? _preparedMember;
+  Future<void>? _accountSwitch;
+  Future<void> _exclusiveTail = Future.value();
+
+  /// Counts wipes, to tell that something was read before one
+  int _dataEpoch = 0;
+
+  /// Counts edits of the feed
+  int _feedGeneration = 0;
+
+  RecommendService({
+    RecDao? dao,
+    RecRequestGate? gate,
+    RecFavoriteSync? favoriteSync,
+    RecMetadataSync? metadataSync,
+    RecFeedCrawl? feedCrawl,
+    int? Function()? memberId,
+    Future<Uint8List> Function()? loadBackground,
+    RecTrainer? train,
+    Duration autoRefreshDelay = const Duration(seconds: 20),
+  })  : _dao = dao ?? recDao,
+        _gate = gate ?? recRequestGate,
+        _favoriteSync = favoriteSync ?? recFavoriteSync,
+        _metadataSync = metadataSync ?? recMetadataSync,
+        _feedCrawl = feedCrawl ?? recFeedCrawl,
+        _memberId = memberId ?? (() => userSetting.ipbMemberId.value),
+        _loadBackground = loadBackground ?? loadBackgroundGz,
+        _train = train ?? trainModelInIsolate,
+        _autoRefreshDelay = autoRefreshDelay;
+
+  /// Never stays at [RecPhase.coolingDown] after the cooldown
+  RecPhase get phase => _phase == RecPhase.coolingDown && cooldownUntil == null ? RecPhase.idle : _phase;
+
+  /// Of the current phase. Favorites, galleries or pages, null when there is nothing to count.
+  RecSyncProgress? get progress => _progress;
+
+  bool get isRunning => _running != null;
+
+  /// Technical text, from the last run if it failed
+  String? get lastError => _lastError;
+
+  /// Null if the last run didn't fail or failed for another reason than a request
+  RecStopReason? get lastErrorReason => _lastErrorReason;
+
+  /// Unix seconds, null when requests are allowed
+  int? get cooldownUntil => (_cooldownUntil ?? 0) > _gate.nowSeconds ? _cooldownUntil : null;
+
+  RecStats get stats => _stats;
+
+  /// Null while there is no model
+  RecModelMeta? get modelMeta => _modelMeta;
+
+  static SearchConfig defaultFeed() => SearchConfig(keyword: r'language:chinese$');
+
+  @override
+  List<JHLifeCircleBean> get initDependencies => super.initDependencies..addAll([localConfigService, userSetting, recommendSetting, ehRequest]);
+
+  @override
+  Future<void> doInitBean() async {
+    Get.put(this, permanent: true);
+
+    /// listen to login and logout
+    ever(userSetting.ipbMemberId, (_) => onAccountChanged());
+  }
+
+  @override
+  Future<void> doAfterBeanReady() async {
+    /// Other services send their requests right after the start
+    Timer(_autoRefreshDelay, autoRefreshIfDue);
+    await _loadState();
+  }
+
+  /// Without ids, [GetxController.update] would call [refresh], which means something else here
+  @override
+  void update([List<Object>? ids, bool condition = true]) {
+    if (ids != null) {
+      super.update(ids, condition);
+    } else if (condition) {
+      super.refresh();
+      super.update([statusId, statsId, rankingId]);
+    }
+  }
+
+  // ---------------------------------------------------------------- runs
+
+  /// Brings everything up to date: favorites, feed, metadata, model, scores. Joins a run that is already under way. Never throws.
+  ///
+  /// It doesn't begin the first full favorites sync. Only with [manual] it goes on with an interrupted one.
+  @override
+  Future<RecRunResult> refresh({bool manual = false}) {
+    return _running ?? _start((run) => _refresh(run, mayBeginInitialSync: false, mayContinueInitialSync: manual));
+  }
+
+  /// The explicit first run, ~30 minutes for 19,000 favorites. Can be interrupted at any time, calling it again goes on.
+  Future<RecRunResult> startInitialSync() {
+    return _running ?? _start((run) => _refresh(run, mayBeginInitialSync: true, mayContinueInitialSync: true));
+  }
+
+  /// A refresh that looks at all favorites again, to find those removed elsewhere
+  Future<RecRunResult> fullResyncFavorites() async {
+    if (isRunning) {
+      return RecRunResult.busy;
+    }
+    return _start((run) => _refresh(run, mayBeginInitialSync: true, mayContinueInitialSync: true, forceFull: true));
+  }
+
+  /// Trains whether due or not and scores all candidates. Sends no requests.
+  Future<RecRunResult> retrain() async {
+    if (isRunning) {
+      return RecRunResult.busy;
+    }
+    return _start((run) async {
+      if (!await _trainModel(run, force: true)) {
+        return RecRunResult.notEnoughFavorites;
+      }
+      await _scoreCandidates(run);
+      return RecRunResult.completed;
+    });
+  }
+
+  /// Ends the current run before its next request or step. What it stored stays valid.
+  void cancel() => _cancelToken?.cancel();
+
+  /// Deletes everything but a running cooldown. The next sync is a first one again.
+  Future<void> resetAll() async {
+    cancel();
+    await _exclusively(() => _wipe(_memberId()));
+    await _loadState();
+    update([rankingId]);
+  }
+
+  /// Runs once after the app start
+  @visibleForTesting
+  Future<void> autoRefreshIfDue() async {
+    try {
+      if (recommendSetting.autoRefresh.isFalse || isRunning || await _ensureAccount() == null) {
+        return;
+      }
+
+      int now = _gate.nowSeconds;
+      if (!isAutoRefreshDue(
+        now: now,
+        favoritesSyncedAt: await _dao.getKvInt(RecKvKeys.favFullDoneAt),
+        lastRefreshAt: await _dao.getKvInt(RecKvKeys.lastRefreshAt),
+        lastAutoRefreshAt: await _dao.getKvInt(RecKvKeys.lastAutoRefreshAt),
+      )) {
+        return;
+      }
+      await _dao.setKvInt(RecKvKeys.lastAutoRefreshAt, now);
+      log.info('Recommender refreshes automatically');
+      await refresh();
+    } catch (e, s) {
+      log.error('Automatic refresh of the recommender failed', e, s);
+    }
+  }
+
+  /// A time in the future was written with a wrong clock and doesn't count
+  static bool isAutoRefreshDue({required int now, required int? favoritesSyncedAt, required int? lastRefreshAt, required int? lastAutoRefreshAt}) {
+    bool isOlderThan(int? time, int seconds) => time == null || time > now || now - time > seconds;
+
+    return favoritesSyncedAt != null &&
+        isOlderThan(lastRefreshAt, RecConstants.autoRefreshIntervalSeconds) &&
+        isOlderThan(lastAutoRefreshAt, RecConstants.autoRefreshRetrySeconds);
+  }
+
+  static bool isTrainingDue({
+    required RecModelMeta? meta,
+    required bool isInitialSyncDone,
+    required int trainable,
+    required int favoriteChanges,
+    required int now,
+  }) {
+    if (trainable < RecConstants.minPositives) {
+      return false;
+    }
+    if (meta == null) {
+      return isInitialSyncDone;
+    }
+    return favoriteChanges >= RecConstants.retrainAfterFavoriteChanges ||
+
+        /// Favorites that had no metadata yet at the last training
+        trainable - meta.nPos >= RecConstants.retrainAfterFavoriteChanges ||
+        now - meta.trainedAt > RecConstants.retrainAfterSeconds ||
+
+        /// Trained with a wrong clock
+        meta.trainedAt > now;
+  }
+
+  /// Candidates first seen before this may go. Each one first has to be a negative of at least one training, once there is a model.
+  static int pruneBefore({required int now, required int retentionDays, required int? trainedAt}) {
+    int expired = now - retentionDays * RecConstants.secondsPerDay;
+    return trainedAt == null ? expired : math.min(expired, trainedAt - RecConstants.observedNegativeAgeSeconds);
+  }
+
+  Future<RecRunResult> _start(Future<RecRunResult> Function(_Run run) body) {
+    RecCancelToken token = RecCancelToken();
+    _cancelToken = token;
+    _lastError = null;
+    _lastErrorReason = null;
+
+    Future<RecRunResult> result = _execute(token, body).whenComplete(() {
+      _running = null;
+      _cancelToken = null;
+      update([statusId]);
+    });
+    _running = result;
+    update([statusId]);
+    return result;
+  }
+
+  Future<RecRunResult> _execute(RecCancelToken token, Future<RecRunResult> Function(_Run run) body) async {
+    RecRunResult result;
+    try {
+      int? member = await _ensureAccount();
+      result = member == null
+          ? RecRunResult.notLoggedIn
+          : await _exclusively(() async {
+              _runMember = member;
+              try {
+                _Run run = _Run(token, () => _memberId() == member);
+                run.check();
+                return await body(run);
+              } finally {
+                _runMember = null;
+              }
+            });
+    } on RecSyncException catch (e) {
+      result = switch (e.reason) {
+        RecStopReason.cancelled => RecRunResult.cancelled,
+        RecStopReason.coolingDown => RecRunResult.coolingDown,
+        _ => RecRunResult.failed,
+      };
+      if (result == RecRunResult.failed) {
+        _lastError = e.message;
+        _lastErrorReason = e.reason;
+      }
+      log.warning('Recommender run ended early', e);
+    } catch (e, s) {
+      result = RecRunResult.failed;
+      _lastError = e.toString();
+      log.error('Recommender run failed', e, s);
+    }
+
+    try {
+      await _readCooldown();
+      await _readStats();
+    } catch (e, s) {
+      log.error('Read the state of the recommender failed', e, s);
+    }
+    _progress = null;
+    _phase = switch (result) {
+      _ when cooldownUntil != null => RecPhase.coolingDown,
+      RecRunResult.failed => RecPhase.error,
+      _ => RecPhase.idle,
+    };
+    log.info('Recommender run: ${result.name}');
+    return result;
+  }
+
+  Future<RecRunResult> _refresh(
+    _Run run, {
+    required bool mayBeginInitialSync,
+    required bool mayContinueInitialSync,
+    bool forceFull = false,
+  }) async {
+    if (await _gate.cooldownUntil() != null) {
+      return RecRunResult.coolingDown;
+    }
+
+    bool isInitialSyncDone = await _dao.getKvInt(RecKvKeys.favFullDoneAt) != null;
+    bool isInitialSyncBegun = await _dao.getKv(RecKvKeys.favFullCursor) != null;
+    if (!isInitialSyncDone && !mayBeginInitialSync && !(mayContinueInitialSync && isInitialSyncBegun)) {
+      return RecRunResult.needsInitialSync;
+    }
+
+    /// Goes round again only if the user edited the feed after it was read
+    bool isFeedOutdated = true;
+    while (isFeedOutdated) {
+      run.feedGeneration = null;
+      try {
+        await _refreshOnce(run, forceFull: forceFull);
+        isFeedOutdated = run.feedGeneration != _feedGeneration;
+      } on RecSyncException catch (e) {
+        isFeedOutdated = run.feedGeneration != null && run.feedGeneration != _feedGeneration;
+        if (e.reason != RecStopReason.cancelled || !run.isWanted || !isFeedOutdated) {
+          rethrow;
+        }
+      }
+      forceFull = false;
+    }
+
+    await _dao.setKvInt(RecKvKeys.lastRefreshAt, _gate.nowSeconds);
+    return RecRunResult.completed;
+  }
+
+  Future<void> _refreshOnce(_Run run, {required bool forceFull}) async {
+    _enterPhase(RecPhase.syncingFavorites);
+    await _favoriteSync.sync(forceFull: forceFull, onProgress: _onProgress, cancelToken: run.token);
+    await _readStats();
+    run.check();
+
+    _enterPhase(RecPhase.crawlingFeed);
+    run.feedGeneration = _feedGeneration;
+    SearchConfig feed = await loadFeed();
+    await _feedCrawl.crawl(feed, maxPages: recommendSetting.maxPagesPerRefresh.value, onProgress: _onProgress, cancelToken: run.token);
+    RecModel? model = recommendSetting.creatorBacklog.isTrue ? await _loadModel() : null;
+    if (model != null) {
+      /// It would switch back to the feed it is given
+      if (run.feedGeneration != _feedGeneration) {
+        throw const RecSyncException(RecStopReason.cancelled, 'The feed was changed');
+      }
+      await _feedCrawl.crawlCreators(feed, weights: model.weights, onProgress: _onProgress, cancelToken: run.token);
+    }
+    await _readStats();
+    run.check();
+
+    _enterPhase(RecPhase.fetchingMetadata);
+    await _metadataSync.sync(onProgress: _onProgress, cancelToken: run.token);
+    await _readStats();
+    run.check();
+
+    /// New candidates still get a score of the previous model if the training fails
+    (Object, StackTrace)? trainingFailure;
+    try {
+      await _trainModel(run);
+    } on RecSyncException {
+      rethrow;
+    } catch (e, s) {
+      trainingFailure = (e, s);
+    }
+    await _scoreCandidates(run);
+    await _pruneCandidates(run);
+    if (trainingFailure != null) {
+      Error.throwWithStackTrace(trainingFailure.$1, trainingFailure.$2);
+    }
+  }
+
+  /// Returns false if there are too few favorites. Without [force], only trains when due.
+  Future<bool> _trainModel(_Run run, {bool force = false}) async {
+    int now = _gate.nowSeconds;
+    int trainable = await _dao.countTrainableFavorites();
+    int favoriteChanges = await _dao.getKvInt(RecKvKeys.favChanges) ?? 0;
+    if (trainable < RecConstants.minPositives) {
+      log.info('Not enough favorites to train: $trainable');
+      return false;
+    }
+    if (!force &&
+        !isTrainingDue(
+          meta: await _dao.loadModelMeta(),
+          isInitialSyncDone: await _dao.getKvInt(RecKvKeys.favFullDoneAt) != null,
+          trainable: trainable,
+          favoriteChanges: favoriteChanges,
+          now: now,
+        )) {
+      return true;
+    }
+
+    _enterPhase(RecPhase.training);
+    TrainingOutput output = await _train(await _dao.loadTrainingInput(backgroundGz: await _loadBackground(), now: now));
+    run.check();
+
+    RecModel model = await _dao.transaction(() async {
+      /// Favorites may have changed during the training
+      int newChanges = math.max(0, (await _dao.getKvInt(RecKvKeys.favChanges) ?? 0) - favoriteChanges);
+      await _dao.setKvInt(RecKvKeys.favChanges, newChanges);
+      return _dao.saveModel(output, trainedAt: now);
+    });
+    _model = model;
+    _modelMeta = model.meta;
+    log.info('Recommender model ${jsonEncode(model.meta.toJson())}');
+    update([statsId]);
+    return true;
+  }
+
+  Future<void> _scoreCandidates(_Run run) async {
+    RecModel? model = await _loadModel();
+    if (model == null) {
+      return;
+    }
+
+    _enterPhase(RecPhase.scoring);
+    int done = 0;
+    while (true) {
+      run.check();
+      List<RecItem> items = await _dao.listCandidatesToScore(modelVersion: model.meta.version, limit: RecConstants.scoreBatchSize);
+      if (items.isEmpty) {
+        break;
+      }
+
+      /// Every item gets a score, so it isn't listed again
+      await _dao.updateScores({for (RecItem item in items) item.gid: model.score(extractFeatures(item))}, modelVersion: model.meta.version);
+      done += items.length;
+      _onProgress((done: done, total: null));
+
+      /// Let the UI draw
+      await Future.delayed(Duration.zero);
+    }
+    if (done > 0) {
+      log.info('Scored $done candidates with model ${model.meta.version}');
+      update([rankingId]);
+    }
+  }
+
+  Future<void> _pruneCandidates(_Run run) async {
+    run.check();
+    int before = pruneBefore(now: _gate.nowSeconds, retentionDays: recommendSetting.retentionDays.value, trainedAt: _modelMeta?.trainedAt);
+    int count = await _dao.pruneCandidates(firstSeenBefore: before);
+    if (count > 0) {
+      log.info('Pruned $count candidates');
+      update([rankingId]);
+    }
+  }
+
+  void _enterPhase(RecPhase phase) {
+    _phase = phase;
+    _progress = null;
+    update([statusId]);
+  }
+
+  void _onProgress(RecSyncProgress progress) {
+    _progress = progress;
+    update([statusId]);
+  }
+
+  // ---------------------------------------------------------------- feed
+
+  /// The saved search new galleries are taken from
+  Future<SearchConfig> loadFeed() async {
+    String? configString = await localConfigService.read(configKey: ConfigEnum.searchConfig, subConfigKey: feedConfigKey);
+    if (configString == null) {
+      return defaultFeed();
+    }
+    try {
+      SearchConfig feed = SearchConfig.fromJson(jsonDecode(configString));
+
+      /// The filter dialog offers other lists as well, but only this one shows new uploads
+      return feed.copyWith(searchType: SearchType.gallery);
+    } catch (e, s) {
+      log.error('Saved feed is damaged, use the default one', e, s);
+      return defaultFeed();
+    }
+  }
+
+  /// Saves an edited feed and drops what belongs to the previous one. Then call [refresh]: a run under way starts over with the new feed.
+  Future<void> changeFeed(SearchConfig feed) async {
+    String previous = RecFeedCrawl.signatureOf(await loadFeed());
+    await localConfigService.write(configKey: ConfigEnum.searchConfig, subConfigKey: feedConfigKey, value: jsonEncode(feed));
+    SearchConfig current = await loadFeed();
+    if (RecFeedCrawl.signatureOf(current) == previous) {
+      return;
+    }
+    _feedGeneration++;
+
+    try {
+      if (await _ensureAccount() == null) {
+        return;
+      }
+      await _feedCrawl.switchFeed(current);
+      await _readStats();
+      update([rankingId]);
+    } catch (e, s) {
+      /// The next crawl notices the change by itself
+      log.error('Switch the feed of the recommender failed', e, s);
+    }
+  }
+
+  // ---------------------------------------------------------------- ranking
+
+  /// Everything to show, best first. Galleries blocked by the user's local rules are left out.
+  Future<List<RecRankedGallery>> buildRanking() async {
+    if (await _ensureAccount() == null) {
+      return [];
+    }
+
+    int now = _gate.nowSeconds;
+    List<({int gid, double score, double display})> keys = [
+      for (({int gid, double score, int posted}) key in await _dao.listRankedKeys())
+        (gid: key.gid, score: key.score, display: displayScore(key.score, posted: key.posted, now: now)),
+    ]..sort((a, b) {
+        int result = b.display.compareTo(a.display);
+        return result != 0 ? result : b.gid.compareTo(a.gid);
+      });
+
+    List<RecRankedGallery> ranking = [];
+    for (List<({int gid, double score, double display})> chunk in keys.slices(_rankingChunk)) {
+      Map<int, RecGallery> galleries = {
+        for (RecGallery gallery in await _dao.getGalleries(chunk.map((key) => key.gid).toList())) gallery.gid: gallery,
+      };
+      List<Gallery> allowed = await localBlockRuleService.executeRules<Gallery>(galleries.values.map(recGallery2Gallery).toList());
+      Set<int> allowedGids = {for (Gallery gallery in allowed) gallery.gid};
+      for (({int gid, double score, double display}) key in chunk) {
+        if (allowedGids.contains(key.gid)) {
+          ranking.add((gallery: galleries[key.gid]!, score: key.score, display: key.display));
+        }
+      }
+    }
+    return ranking;
+  }
+
+  /// Why a gallery is where it is. Null without a model, or if the gallery isn't known with its tags.
+  Future<RecExplanation?> explain(int gid) async {
+    if (await _ensureAccount() == null) {
+      return null;
+    }
+    RecGallery? gallery = await _dao.getGallery(gid);
+    RecModel? model = await _loadModel();
+    if (gallery == null || !gallery.hasMetadata || model == null) {
+      return null;
+    }
+    List<String> features = extractFeatures(gallery.item);
+    ({List<RecFeatureWeight> positive, List<RecFeatureWeight> negative}) reasons = model.explain(features);
+    return (score: model.score(features), positive: reasons.positive, negative: reasons.negative);
+  }
+
+  /// The strongest features of the model in both directions, strongest first. Empty without a model.
+  Future<({List<RecFeatureWeight> positive, List<RecFeatureWeight> negative})> topFeatures({int positive = 40, int negative = 15}) async {
+    RecModel? model = await _ensureAccount() == null ? null : await _loadModel();
+    List<RecFeatureWeight> features = [
+      for (MapEntry<String, double> entry in model?.weights.entries ?? const []) (feature: entry.key, weight: entry.value),
+    ]..sort((a, b) {
+        int result = b.weight.compareTo(a.weight);
+        return result != 0 ? result : a.feature.compareTo(b.feature);
+      });
+    return (
+      positive: features.where((feature) => feature.weight > 0).take(positive).toList(),
+      negative: features.reversed.where((feature) => feature.weight < 0).take(negative).toList(),
+    );
+  }
+
+  // ---------------------------------------------------------------- user actions, never throw
+
+  /// "Not interested": the gallery doesn't show up again and counts as a strong negative. Returns whether that was stored.
+  Future<bool> dismiss(int gid) async {
+    return await _quietly('dismiss $gid', () async {
+          bool changed = await _dao.setCandidateState(
+            gid,
+            RecCandidateState.dismissed,
+            onlyFrom: {RecCandidateState.fresh, RecCandidateState.opened},
+          );
+          await _readStats();
+          return changed;
+        }) ??
+        false;
+  }
+
+  Future<void> markOpened(int gid) async {
+    await _quietly('mark $gid as opened', () => _dao.setCandidateState(gid, RecCandidateState.opened, onlyFrom: {RecCandidateState.fresh}));
+  }
+
+  /// After the site accepted the change. [favIndex] is the folder, null if the gallery isn't a favorite any more.
+  Future<void> onFavoriteChanged(int gid, String token, {required int? favIndex}) async {
+    await _quietly('record the favorite $gid', () async {
+      await _dao.transaction(() async {
+        RecFavorite? known = await _dao.getFavorite(gid);
+        if (favIndex == null) {
+          if (known != null) {
+            await _dao.deleteFavorites([gid]);
+            await recordFavoriteChanges(_dao, 1);
+          }
+
+          /// The user has seen it and it can be recommended again
+          await _dao.setCandidateState(gid, RecCandidateState.opened, onlyFrom: {RecCandidateState.favorited});
+          return;
+        }
+
+        if (known == null) {
+          await _dao.prependFavorites([RecFavorite(gid: gid, token: token, favcat: favIndex, favedAt: _gate.nowSeconds, seq: 0)]);
+          await recordFavoriteChanges(_dao, 1);
+        } else {
+          /// Only moved to another folder
+          await _dao.upsertFavorites([RecFavorite(gid: gid, token: token, favcat: favIndex, seq: known.seq)]);
+        }
+        await _dao.setCandidateState(gid, RecCandidateState.favorited);
+      });
+      await _readStats();
+      update([rankingId]);
+    });
+  }
+
+  Future<void> recordHHDownload(int gid, String resolution) async {
+    await _quietly('record the H@H download $gid', () => _dao.putHHDownload((gid: gid, ts: _gate.nowSeconds, resolution: resolution)));
+  }
+
+  /// When this gallery was last queued for H@H in this app, local time. Also null if it takes too long to find out.
+  Future<DateTime?> hhDownloadedAt(int gid) async {
+    RecHHDownload? download = await _quietly(
+      'look up the H@H download $gid',
+      () => _dao.getHHDownload(gid),
+      timeout: const Duration(seconds: 2),
+    );
+    return download == null ? null : DateTime.fromMillisecondsSinceEpoch(download.ts * 1000);
+  }
+
+  /// Null if it failed, timed out or nobody is logged in
+  Future<T?> _quietly<T>(String what, Future<T?> Function() action, {Duration? timeout}) async {
+    Future<T?> run() async => await _ensureAccount() == null ? null : await action();
+    try {
+      return await (timeout == null ? run() : run().timeout(timeout));
+    } catch (e, s) {
+      log.error('Recommender failed to $what', e, s);
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------- account and state
+
+  /// Login or logout
+  @visibleForTesting
+  Future<void> onAccountChanged() async {
+    if (_runMember != null && _runMember != _memberId()) {
+      cancel();
+    }
+    try {
+      await _loadState();
+      update([rankingId]);
+    } catch (e, s) {
+      log.error('Switch the account of the recommender failed', e, s);
+    }
+  }
+
+  /// Returns the logged-in account, after wiping the data of any other one. Null when logged out: the data is kept for the case that the same
+  /// user logs in again, but must not be used.
+  Future<int?> _ensureAccount() async {
+    int? member = _memberId();
+    while (member != null && member != _preparedMember) {
+      if (_runMember != null && _runMember != member) {
+        cancel();
+      }
+      await (_accountSwitch ??= _exclusively(_prepareAccount).whenComplete(() => _accountSwitch = null));
+      member = _memberId();
+    }
+    return member;
+  }
+
+  Future<void> _prepareAccount() async {
+    int? member = _memberId();
+    if (member == null) {
+      return;
+    }
+    if (await _dao.getKvInt(RecKvKeys.memberId) != member) {
+      log.info('Recommender starts with a new account');
+      await _wipe(member);
+    }
+    _preparedMember = member;
+  }
+
+  Future<void> _wipe(int? member) async {
+    await _dao.transaction(() async {
+      await _dao.clearAll();
+      if (member != null) {
+        await _dao.setKvInt(RecKvKeys.memberId, member);
+      }
+    });
+    _dataEpoch++;
+    _model = null;
+    _modelMeta = null;
+    _stats = const RecStats();
+    _lastError = null;
+    _lastErrorReason = null;
+  }
+
+  /// One after the other: runs, and everything that deletes the data they work on
+  Future<T> _exclusively<T>(Future<T> Function() action) {
+    Future<T> result = _exclusiveTail.then((_) => action());
+    _exclusiveTail = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// The weights are only read when needed, it's ~60,000 rows
+  Future<RecModel?> _loadModel() async {
+    if (_model == null) {
+      int epoch = _dataEpoch;
+      RecModel? model = await _dao.loadModel();
+      if (epoch == _dataEpoch) {
+        _model ??= model;
+      }
+    }
+    return _model;
+  }
+
+  Future<void> _loadState() async {
+    await _ensureAccount();
+    await _readCooldown();
+    await _readStats();
+    if (!isRunning) {
+      _phase = cooldownUntil != null ? RecPhase.coolingDown : RecPhase.idle;
+      update([statusId]);
+    }
+  }
+
+  Future<void> _readCooldown() async => _cooldownUntil = await _gate.cooldownUntil();
+
+  Future<void> _readStats() async {
+    int epoch = _dataEpoch;
+    RecStats stats = const RecStats();
+    RecModelMeta? modelMeta;
+    if (_memberId() != null) {
+      stats = RecStats(
+        favorites: await _dao.countFavorites(),
+        trainableFavorites: await _dao.countTrainableFavorites(),
+        siteFavorites: _favoriteSync.expectedTotal?.call(),
+        candidates: await _dao.countCandidates({RecCandidateState.fresh, RecCandidateState.opened}),
+        missingMetadata: await _dao.countMissingMetadata(now: _gate.nowSeconds),
+        favoritesSyncedAt: await _dao.getKvInt(RecKvKeys.favFullDoneAt),
+        isFavoriteWalkPending: await _dao.getKv(RecKvKeys.favFullCursor) != null,
+        lastRefreshAt: await _dao.getKvInt(RecKvKeys.lastRefreshAt),
+      );
+      modelMeta = await _dao.loadModelMeta();
+    }
+
+    /// Read before a wipe, which has set them
+    if (epoch == _dataEpoch) {
+      _stats = stats;
+      _modelMeta = modelMeta;
+      update([statsId]);
+    }
+  }
+}
+
+class _Run {
+  final RecCancelToken token;
+  final bool Function() _isSameAccount;
+
+  /// Value of the feed counter when the feed was read, null before that
+  int? feedGeneration;
+
+  _Run(this.token, this._isSameAccount);
+
+  bool get isWanted => !token.isCancelled && _isSameAccount();
+
+  /// Throws when the run has to end
+  void check() {
+    if (!isWanted) {
+      throw const RecSyncException(RecStopReason.cancelled, 'Cancelled');
+    }
+  }
+}

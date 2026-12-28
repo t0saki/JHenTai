@@ -14,6 +14,8 @@ import 'package:jhentai/src/database/dao/gallery_dao.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
+import 'package:jhentai/src/fork/recommend/rec_hh_guard.dart';
+import 'package:jhentai/src/fork/recommend/recommend_service.dart';
 import 'package:jhentai/src/mixin/login_required_logic_mixin.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/gallery_comment.dart';
@@ -544,6 +546,8 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
       return;
     }
 
+    unawaited(recommendService.onFavoriteChanged(state.galleryUrl.gid, state.galleryUrl.token, favIndex: operation.isDelete ? null : operation.favIndex));
+
     removeCache();
 
     state.favoriteState = LoadingState.idle;
@@ -739,6 +743,10 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
       return;
     }
 
+    if (!await confirmRepeatedHHDownload(state.galleryUrl.gid)) {
+      return;
+    }
+
     String? resolution = await Get.dialog(EHDownloadHHDialog(archivePageUrl: state.galleryDetails!.archivePageUrl));
     if (resolution == null) {
       return;
@@ -768,6 +776,7 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
     }
 
     if (result.success) {
+      unawaited(recommendService.recordHHDownload(state.galleryUrl.gid, resolution));
       toast(result.message, isShort: false);
     } else {
       log.error('H@H download rejected: ${result.message}');

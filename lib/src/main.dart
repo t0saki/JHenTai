@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/fork/recommend/recommend_service.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/network/jh_request.dart';
@@ -102,6 +104,8 @@ List<JHLifeCircleBean> lifeCircleBeans = [
   userSetting,
   keyboardShortcutSetting,
   builtInBlockedUserService,
+  recommendSetting,
+  recommendService,
 ];
 
 void main(List<String> args) async {

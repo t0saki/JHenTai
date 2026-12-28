@@ -414,7 +414,7 @@ class RecDao {
   /// Null when nothing was trained yet
   Future<RecModel?> loadModel() {
     return db.transaction(() async {
-      Map<String, dynamic>? meta = await getKvJson(RecKvKeys.modelMeta);
+      RecModelMeta? meta = await loadModelMeta();
       if (meta == null) {
         return null;
       }
@@ -423,8 +423,14 @@ class RecDao {
           row['feature'] as String: (row['weight'] as num).toDouble(),
       };
       double? bias = weights.remove(_biasFeature);
-      return bias == null ? null : RecModel(meta: RecModelMeta.fromJson(meta), weights: weights, bias: bias);
+      return bias == null ? null : RecModel(meta: meta, weights: weights, bias: bias);
     });
+  }
+
+  /// Of the current model, without its weights. Null when nothing was trained yet.
+  Future<RecModelMeta?> loadModelMeta() async {
+    Map<String, dynamic>? meta = await getKvJson(RecKvKeys.modelMeta);
+    return meta == null ? null : RecModelMeta.fromJson(meta);
   }
 
   /// 0 before the first training

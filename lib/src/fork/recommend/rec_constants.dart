@@ -68,6 +68,17 @@ class RecConstants {
   static const int creatorPoolSize = 60;
   static const int creatorRecrawlSeconds = 21 * secondsPerDay;
 
+  /// Favorites added or removed since the last training that make a new one due
+  static const int retrainAfterFavoriteChanges = 20;
+  static const int retrainAfterSeconds = 7 * secondsPerDay;
+
+  static const int scoreBatchSize = 200;
+
+  static const int autoRefreshIntervalSeconds = 6 * 3600;
+
+  /// An automatic refresh that didn't get to its end isn't repeated by the next app start before this long
+  static const int autoRefreshRetrySeconds = 1800;
+
   static const int secondsPerDay = 86400;
 
   static const String backgroundAsset = 'assets/fork/rec_background_zh.jsonl.gz';
@@ -93,4 +104,13 @@ class RecKvKeys {
   static const String feedHighWater = 'feed_high_water';
   static const String creatorCrawled = 'creator_crawled';
   static const String cooldownUntil = 'cooldown_until';
+
+  /// ipb_member_id of the account all other data belongs to
+  static const String memberId = 'member_id';
+
+  /// When a refresh last got through all its steps
+  static const String lastRefreshAt = 'last_refresh_at';
+
+  /// When a refresh last started by itself, whatever became of it
+  static const String lastAutoRefreshAt = 'last_auto_refresh_at';
 }
