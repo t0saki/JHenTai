@@ -1,4 +1,5 @@
 import 'package:get/get.dart';
+import 'package:jhentai/src/fork/l18n/fork_locale_text.dart';
 import 'package:jhentai/src/l18n/en_US.dart';
 import 'package:jhentai/src/l18n/zh_CN.dart';
 import 'package:jhentai/src/l18n/zh_TW.dart';
@@ -9,11 +10,11 @@ import 'package:jhentai/src/l18n/ru_RU.dart';
 class LocaleText extends Translations {
   @override
   Map<String, Map<String, String>> get keys => {
-        'en_US': en_US.keys(),
-        'zh_CN': zh_CN.keys(),
-        'zh_TW': zh_TW.keys(),
-        'pt_BR': pt_BR.keys(),
-        'ko_KR': ko_KR.keys(),
-        'ru_RU': ru_RU.keys(),
+        'en_US': {...en_US.keys(), ...ForkLocaleText.keysOf('en_US')},
+        'zh_CN': {...zh_CN.keys(), ...ForkLocaleText.keysOf('zh_CN')},
+        'zh_TW': {...zh_TW.keys(), ...ForkLocaleText.keysOf('zh_TW')},
+        'pt_BR': {...pt_BR.keys(), ...ForkLocaleText.keysOf('pt_BR')},
+        'ko_KR': {...ko_KR.keys(), ...ForkLocaleText.keysOf('ko_KR')},
+        'ru_RU': {...ru_RU.keys(), ...ForkLocaleText.keysOf('ru_RU')},
       };
 }

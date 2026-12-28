@@ -47,6 +47,7 @@ android {
 
     defaultConfig {
         applicationId "top.jtmonster.jhentai"
+        applicationIdSuffix ".fork"
         minSdkVersion 24
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
