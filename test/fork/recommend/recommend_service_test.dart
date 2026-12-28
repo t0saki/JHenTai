@@ -875,17 +875,22 @@ void main() {
   });
 
   test('settings survive a restart, values without an option are ignored', () async {
-    expect(jsonDecode(recommendSetting.toConfigString()), {'autoRefresh': true, 'retentionDays': 30, 'maxPagesPerRefresh': 8, 'creatorBacklog': false});
+    expect(jsonDecode(recommendSetting.toConfigString()), {
+      'autoRefresh': true, 'retentionDays': 30, 'maxPagesPerRefresh': 8, 'creatorBacklog': false, 'useCovers': true, 'coversPerRefresh': 300, //
+    });
     await recommendSetting.saveAutoRefresh(false);
     await recommendSetting.saveRetentionDays(60);
     await recommendSetting.saveMaxPagesPerRefresh(16);
     await recommendSetting.saveCreatorBacklog(true);
+    await recommendSetting.saveUseCovers(false);
+    await recommendSetting.saveCoversPerRefresh(600);
 
     RecommendSetting restored = RecommendSetting();
     await restored.initBean();
     expect(restored.toConfigString(), recommendSetting.toConfigString());
 
-    restored.applyBeanConfig('{"retentionDays": 1, "maxPagesPerRefresh": 1000}');
+    restored.applyBeanConfig('{"retentionDays": 1, "maxPagesPerRefresh": 1000, "coversPerRefresh": 7}');
     expect([restored.retentionDays.value, restored.maxPagesPerRefresh.value, restored.autoRefresh.value], [60, 16, false]);
+    expect([restored.useCovers.value, restored.coversPerRefresh.value], [false, 600]);
   });
 }

@@ -302,6 +302,7 @@ void main() {
       service.setUpSynced(1);
       service.explanation = (
         score: 1.834,
+        cover: -0.421,
         positive: [
           (feature: 't:artist:someone', weight: 1.2),
           (feature: 'p:2', weight: 0.5),
@@ -315,6 +316,7 @@ void main() {
       await tester.tap(find.text('为什么推荐'));
       await settle(tester);
       expect(find.text('分数: 1.83'), findsOneWidget);
+      expect(find.text('其中封面: -0.42'), findsOneWidget);
       for (String chip in ['作者 someone +1.20', '页数 21-30 +0.50', '标题 [c107] +0.40', '上传者 Poster +0.30', '类别 Game CG -0.75']) {
         expect(find.text(chip, findRichText: true), findsOneWidget);
       }

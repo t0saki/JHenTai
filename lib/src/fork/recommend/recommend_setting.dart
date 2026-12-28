@@ -12,12 +12,17 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   /// Never shorter than the time a candidate needs to count as a negative
   static const List<int> retentionDaysOptions = [21, 30, 60];
   static const List<int> maxPagesPerRefreshOptions = [4, 8, 16];
+  static const List<int> coversPerRefreshOptions = [150, 300, 600];
 
   /// At app start, see [RecommendService.autoRefreshIfDue]
   RxBool autoRefresh = true.obs;
   RxInt retentionDays = 30.obs;
   RxInt maxPagesPerRefresh = RecConstants.defaultFeedPagesPerRefresh.obs;
   RxBool creatorBacklog = true.obs;
+
+  /// Whether covers are looked at and count in the ranking
+  RxBool useCovers = true.obs;
+  RxInt coversPerRefresh = RecConstants.defaultCoversPerRefresh.obs;
 
   @override
   ConfigEnum get configEnum => ConfigEnum.recommendSetting;
@@ -29,11 +34,14 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
     /// Other values than the options would break the dropdowns
     dynamic retentionDays = map['retentionDays'];
     dynamic maxPagesPerRefresh = map['maxPagesPerRefresh'];
+    dynamic coversPerRefresh = map['coversPerRefresh'];
 
     autoRefresh.value = map['autoRefresh'] ?? autoRefresh.value;
     this.retentionDays.value = retentionDaysOptions.contains(retentionDays) ? retentionDays : this.retentionDays.value;
     this.maxPagesPerRefresh.value = maxPagesPerRefreshOptions.contains(maxPagesPerRefresh) ? maxPagesPerRefresh : this.maxPagesPerRefresh.value;
     creatorBacklog.value = map['creatorBacklog'] ?? creatorBacklog.value;
+    useCovers.value = map['useCovers'] ?? useCovers.value;
+    this.coversPerRefresh.value = coversPerRefreshOptions.contains(coversPerRefresh) ? coversPerRefresh : this.coversPerRefresh.value;
   }
 
   @override
@@ -43,6 +51,8 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
       'retentionDays': retentionDays.value,
       'maxPagesPerRefresh': maxPagesPerRefresh.value,
       'creatorBacklog': creatorBacklog.value,
+      'useCovers': useCovers.value,
+      'coversPerRefresh': coversPerRefresh.value,
     });
   }
 
@@ -73,6 +83,18 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   Future<void> saveCreatorBacklog(bool value) async {
     log.debug('saveCreatorBacklog:$value');
     creatorBacklog.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveUseCovers(bool value) async {
+    log.debug('saveUseCovers:$value');
+    useCovers.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveCoversPerRefresh(int value) async {
+    log.debug('saveCoversPerRefresh:$value');
+    coversPerRefresh.value = value;
     await saveBeanConfig();
   }
 }

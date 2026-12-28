@@ -5,6 +5,7 @@ import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_service_builder.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_taste_dialog.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
+import 'package:jhentai/src/fork/recommend/page/setting_recommend_covers.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
@@ -34,6 +35,8 @@ class SettingRecommendPage extends StatelessWidget {
               _buildAutoRefresh(),
               _buildRetentionDays(),
               _buildMaxPagesPerRefresh(),
+              const Divider(),
+              SettingRecommendCovers(service: service),
               const Divider(),
               ..._buildActions(context, service),
             ],

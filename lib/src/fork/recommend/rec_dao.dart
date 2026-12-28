@@ -1,18 +1,24 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:drift/drift.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_head.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_database.dart';
 import 'package:jhentai/src/fork/recommend/rec_item.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
+import 'package:jhentai/src/fork/recommend/rec_trainer.dart';
 import 'package:jhentai/src/fork/recommend/rec_training_set.dart';
 
 /// Opened by the first query
 RecDao recDao = RecDao(RecDatabase(openRecDatabase()));
 
 typedef RecGidToken = ({int gid, String token});
+
+/// A cover to embed. [hasFailed]: that was tried before, without success.
+typedef RecCoverTask = ({int gid, String thumb, bool hasFailed});
 
 typedef RecHHDownload = ({int gid, int ts, String resolution});
 
@@ -344,13 +350,17 @@ class RecDao {
   /// Returns the number of deleted candidates
   Future<int> deleteCandidatesInState(RecCandidateState state) => _deleteCandidates('state = ?', [state.code]);
 
-  /// Also deletes the galleries nothing refers to any more
+  /// Also deletes the galleries and covers nothing refers to any more
   Future<int> _deleteCandidates(String condition, List<Object?> args) {
     return db.transaction(() async {
       int count = await _update('DELETE FROM rec_candidate WHERE $condition', args);
       await _update('''
         DELETE FROM rec_gallery WHERE NOT EXISTS (SELECT 1 FROM rec_favorite f WHERE f.gid = rec_gallery.gid)
           AND NOT EXISTS (SELECT 1 FROM rec_candidate c WHERE c.gid = rec_gallery.gid)
+      ''');
+      await _update('''
+        DELETE FROM rec_cover WHERE NOT EXISTS (SELECT 1 FROM rec_favorite f WHERE f.gid = rec_cover.gid)
+          AND NOT EXISTS (SELECT 1 FROM rec_candidate c WHERE c.gid = rec_cover.gid)
       ''');
       return count;
     });
@@ -439,6 +449,232 @@ class RecDao {
   /// 0 before the first training
   Future<int> modelVersion() async => await getKvInt(RecKvKeys.modelVersion) ?? 0;
 
+  // ---------------------------------------------------------------- rec_cover
+
+  /// Of the model given as argument. All other rows count as missing.
+  static const String _embedded = '(v.model = ? AND v.emb IS NOT NULL)';
+
+  /// Whether the gallery g needs an embedding. Takes the model, and the times between which a failure still counts: one in the future was
+  /// written with a wrong clock.
+  static const String _needsCover = '''
+    (g.thumb <> '' AND NOT EXISTS (
+      SELECT 1 FROM rec_cover v WHERE v.gid = g.gid AND v.model = ? AND (v.emb IS NOT NULL OR (v.failed_at > ? AND v.failed_at <= ?))
+    ))
+  ''';
+
+  /// Whether an earlier attempt for the gallery g failed. Takes the model.
+  static const String _hasFailedCover = 'EXISTS (SELECT 1 FROM rec_cover v WHERE v.gid = g.gid AND v.model = ? AND v.emb IS NULL) AS has_failed';
+
+  static List<Object?> _needsCoverArgs(String model, int now) => [model, now - RecConstants.coverRetrySeconds, now];
+
+  static const String _isNoFavorite = 'NOT EXISTS (SELECT 1 FROM rec_favorite f WHERE f.gid = c.gid)';
+
+  /// The favorites that should have an embedding
+  static const String _newestFavorites = '(SELECT gid, seq FROM rec_favorite ORDER BY seq, gid DESC LIMIT ${RecConstants.coverFavoritesTarget})';
+
+  /// Embedded candidates that are neither a favorite nor another version of one, the same rule as in [assembleSamples]. Takes the model.
+  static const String _embeddedNegatives = '''
+    FROM rec_cover v JOIN rec_candidate c ON c.gid = v.gid LEFT JOIN rec_gallery g ON g.gid = v.gid
+    WHERE $_embedded AND v.gid NOT IN favorite_versions AND (g.root_gid IS NULL OR g.root_gid NOT IN favorite_versions)
+  ''';
+
+  static const String _withFavoriteVersions = '''
+    WITH favorite_versions AS (
+      SELECT gid FROM rec_favorite
+      UNION SELECT g.root_gid FROM rec_favorite f JOIN rec_gallery g ON g.gid = f.gid WHERE g.root_gid IS NOT NULL
+    )
+  ''';
+
+  /// Of the newest [RecConstants.coverFavoritesTarget] favorites, in the order of [listFavorites]
+  Future<List<RecCoverTask>> listFavoritesToEmbed({required String model, required int now, required int limit}) async {
+    return (await _select(
+      '''
+      SELECT f.gid, g.thumb, $_hasFailedCover FROM $_newestFavorites f JOIN rec_gallery g ON g.gid = f.gid
+      WHERE $_needsCover ORDER BY f.seq, f.gid DESC LIMIT ?
+      ''',
+      [model, ..._needsCoverArgs(model, now), limit],
+    ))
+        .map(_coverTaskFromRow)
+        .toList();
+  }
+
+  /// Candidates that are ranked, those with the highest score first. With [shuffled] in an order that has nothing to do with the score or the
+  /// age, but is always the same.
+  Future<List<RecCoverTask>> listCandidatesToEmbed({required String model, required int now, required int limit, bool shuffled = false}) async {
+    /// Multiplying by an odd number and taking the lower 32 bits gives every gid another place
+    String order = shuffled ? '(c.gid * 2654435761) % 4294967296' : 'c.score DESC, c.gid DESC';
+    return (await _select(
+      '''
+      SELECT c.gid, g.thumb, $_hasFailedCover FROM rec_candidate c JOIN rec_gallery g ON g.gid = c.gid
+      WHERE c.state IN ($_visibleStates) AND c.score IS NOT NULL AND $_isNoFavorite AND $_needsCover ORDER BY $order LIMIT ?
+      ''',
+      [model, ..._needsCoverArgs(model, now), limit],
+    ))
+        .map(_coverTaskFromRow)
+        .toList();
+  }
+
+  /// [embedding] is a quantized one. Replaces whatever is known about the cover, so it is due for scoring.
+  Future<void> putCover(int gid, {required String model, required Int8List embedding, required int now}) => _putCover(gid, model, embedding, null, now);
+
+  /// [failedAt] is usually [now], the cover is tried again [RecConstants.coverRetrySeconds] after it
+  Future<void> putCoverFailure(int gid, {required String model, required int failedAt, required int now}) => _putCover(gid, model, null, failedAt, now);
+
+  Future<void> _putCover(int gid, String model, Int8List? embedding, int? failedAt, int now) {
+    return _update(
+      'INSERT OR REPLACE INTO rec_cover (gid, model, emb, failed_at, at) VALUES (?, ?, ?, ?, ?)',
+      [gid, model, embedding == null ? null : Uint8List.sublistView(embedding), failedAt, now],
+    );
+  }
+
+  /// Among those [listFavoritesToEmbed] cares about
+  Future<int> countEmbeddedNewestFavorites({required String model}) =>
+      _count('SELECT COUNT(*) AS n FROM rec_cover v JOIN $_newestFavorites f ON f.gid = v.gid WHERE $_embedded', [model]);
+
+  /// All of them
+  Future<int> countEmbeddedFavorites({required String model}) =>
+      _count('SELECT COUNT(*) AS n FROM rec_cover v JOIN rec_favorite f ON f.gid = v.gid WHERE $_embedded', [model]);
+
+  /// Those counted by [countCandidates] with the visible states
+  Future<int> countEmbeddedCandidates({required String model}) =>
+      _count('SELECT COUNT(*) AS n FROM rec_cover v JOIN rec_candidate c ON c.gid = v.gid WHERE c.state IN ($_visibleStates) AND $_embedded', [model]);
+
+  /// Candidates in any state that are neither favorites nor other versions of one
+  Future<int> countEmbeddedNegatives({required String model}) => _count('$_withFavoriteVersions SELECT COUNT(*) AS n $_embeddedNegatives', [model]);
+
+  /// The newest favorites, and the same random choice of the others as long as these don't change. Also says how many there are in total.
+  Future<({RecCoverTrainingInput input, int embeddedPositives, int embeddedNegatives})> loadCoverTrainingInput({
+    required String model,
+    required int dimension,
+    required double scale,
+    int maxPositives = RecConstants.coverMaxPositives,
+    int maxNegatives = RecConstants.coverMaxNegatives,
+  }) {
+    return db.transaction(() async {
+      Future<List<int>> gids(String sql) async => [for (Map<String, Object?> row in await _select(sql, [model])) row['gid'] as int];
+
+      List<int> favorites = await gids('SELECT v.gid FROM rec_cover v JOIN rec_favorite f ON f.gid = v.gid WHERE $_embedded ORDER BY f.seq, f.gid DESC');
+      List<int> others = await gids('$_withFavoriteVersions SELECT v.gid $_embeddedNegatives ORDER BY v.gid');
+      List<int> positives = favorites.take(maxPositives).toList()..sort();
+      List<int> negatives = [for (int index in shuffledOrder(others.length, RecConstants.seed).order.take(maxNegatives)) others[index]]..sort();
+
+      List<int> samples = [...positives, ...negatives];
+      Map<int, int> positions = {for (int i = 0; i < samples.length; i++) samples[i]: i};
+      Int8List embeddings = Int8List(samples.length * dimension);
+      for (List<int> chunk in samples.slices(_maxVariables)) {
+        for (Map<String, Object?> row in await _select('SELECT gid, emb FROM rec_cover WHERE gid IN (${_marks(chunk)})', chunk)) {
+          Int8List embedding = _embeddingFromRow(row);
+          if (embedding.length != dimension) {
+            throw StateError('The embedding of ${row['gid']} has ${embedding.length} dimensions');
+          }
+          embeddings.setAll(positions[row['gid']]! * dimension, embedding);
+        }
+      }
+      return (
+        input: RecCoverTrainingInput(
+          dimension: dimension,
+          scale: scale,
+          embeddings: embeddings,
+          nPos: positives.length,
+          nNeg: negatives.length,
+        ),
+        embeddedPositives: favorites.length,
+        embeddedNegatives: others.length,
+      );
+    });
+  }
+
+  /// Visible candidates whose cover has no score of this head. Empty once all got one by [updateCoverScores].
+  Future<List<({int gid, Int8List embedding})>> listCoversToScore({required String model, required int headVersion, required int limit}) async {
+    List<Map<String, Object?>> rows = await _select(
+      '''
+      SELECT v.gid, v.emb FROM rec_cover v JOIN rec_candidate c ON c.gid = v.gid
+      WHERE c.state IN ($_visibleStates) AND $_embedded AND v.scored_head IS NOT ? ORDER BY v.gid DESC LIMIT ?
+      ''',
+      [model, headVersion, limit],
+    );
+    return [for (Map<String, Object?> row in rows) (gid: row['gid'] as int, embedding: _embeddingFromRow(row))];
+  }
+
+  Future<void> updateCoverScores(Map<int, double> scores, {required int headVersion}) {
+    return _batch(
+      'UPDATE rec_cover SET score = ?, scored_head = ? WHERE gid = ?',
+      scores.entries.map((entry) => [entry.value, headVersion, entry.key]),
+    );
+  }
+
+  /// By gid. Scores of other heads are left out, they can't be compared.
+  Future<Map<int, double>> coverScores({required String model, required int headVersion}) async {
+    return {
+      for (Map<String, Object?> row in await _select(
+        'SELECT v.gid, v.score FROM rec_cover v WHERE $_embedded AND v.scored_head = ? AND v.score IS NOT NULL',
+        [model, headVersion],
+      ))
+        row['gid'] as int: (row['score'] as num).toDouble(),
+    };
+  }
+
+  /// Replaces the head and gives it the next version, which makes every embedded candidate due for scoring
+  Future<RecCoverHead> saveCoverHead(
+    RecCoverTrainingOutput output, {
+    required String model,
+    required int trainedAt,
+    required int embeddedPositives,
+    required int embeddedNegatives,
+  }) {
+    return db.transaction(() async {
+      RecCoverHeadMeta meta = RecCoverHeadMeta(
+        version: (await getKvInt(RecKvKeys.coverHeadVersion) ?? 0) + 1,
+        model: model,
+        trainedAt: trainedAt,
+        nPos: output.nPos,
+        nNeg: output.nNeg,
+        embeddedPositives: embeddedPositives,
+        embeddedNegatives: embeddedNegatives,
+        durationMs: output.durationMs,
+      );
+      Float64List vectors = Float64List.fromList([...output.mean, ...output.inverseStd, ...output.weights]);
+      await setKvInt(RecKvKeys.coverHeadVersion, meta.version);
+      await setKvJson(RecKvKeys.coverHeadMeta, meta.toJson());
+      await setKv(RecKvKeys.coverHeadVectors, base64Encode(Uint8List.sublistView(vectors)));
+      return RecCoverHead(meta: meta, mean: output.mean, inverseStd: output.inverseStd, weights: output.weights);
+    });
+  }
+
+  /// Null when there is none for this model, or it is damaged
+  Future<RecCoverHead?> loadCoverHead({required String model, required int dimension}) {
+    return db.transaction(() async {
+      RecCoverHeadMeta? meta = await loadCoverHeadMeta(model: model);
+      String? encoded = await getKv(RecKvKeys.coverHeadVectors);
+      if (meta == null || encoded == null) {
+        return null;
+      }
+      Uint8List bytes;
+      try {
+        /// Copied to be aligned
+        bytes = Uint8List.fromList(base64Decode(encoded));
+      } on FormatException {
+        return null;
+      }
+      if (bytes.length != 3 * dimension * Float64List.bytesPerElement) {
+        return null;
+      }
+      Float64List part(int index) => bytes.buffer.asFloat64List(index * dimension * Float64List.bytesPerElement, dimension);
+      return RecCoverHead(meta: meta, mean: part(0), inverseStd: part(1), weights: part(2));
+    });
+  }
+
+  /// Without its vectors. Null when there is none for this model.
+  Future<RecCoverHeadMeta?> loadCoverHeadMeta({required String model}) async {
+    Map<String, dynamic>? json = await getKvJson(RecKvKeys.coverHeadMeta);
+    return json == null || json['model'] != model ? null : RecCoverHeadMeta.fromJson(json);
+  }
+
+  static RecCoverTask _coverTaskFromRow(Map<String, Object?> row) =>
+      (gid: row['gid'] as int, thumb: row['thumb'] as String, hasFailed: row['has_failed'] == 1);
+
+  static Int8List _embeddingFromRow(Map<String, Object?> row) => Int8List.sublistView(row['emb'] as Uint8List);
+
   // ---------------------------------------------------------------- rec_kv
 
   Future<String?> getKv(String key) async => (await _select('SELECT v FROM rec_kv WHERE k = ?', [key])).firstOrNull?['v'] as String?;
@@ -488,7 +724,7 @@ class RecDao {
   /// Drops all rows of all tables, except a running cooldown: starting over must not hit a site that just complained
   Future<void> clearAll() {
     return db.transaction(() async {
-      for (String table in ['rec_gallery', 'rec_favorite', 'rec_candidate', 'rec_weight', 'rec_hh']) {
+      for (String table in ['rec_gallery', 'rec_favorite', 'rec_candidate', 'rec_weight', 'rec_hh', 'rec_cover']) {
         await _update('DELETE FROM $table');
       }
       await _update('DELETE FROM rec_kv WHERE k <> ?', [RecKvKeys.cooldownUntil]);

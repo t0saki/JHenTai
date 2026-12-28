@@ -132,6 +132,7 @@ dependencies:
   volume_button_override:
     git:
       url: https://github.com/jiangtian616/volume_button_override
+  onnxruntime_v2: 1.23.2+2
 
 dependency_overrides:
   test_api: 0.6.0
@@ -177,3 +178,4 @@ flutter:
 
   assets:
     - assets/fork/
+    - assets/fork/cover/

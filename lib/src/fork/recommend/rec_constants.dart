@@ -81,6 +81,50 @@ class RecConstants {
   /// An automatic refresh that didn't get to its end isn't repeated by the next app start before this long
   static const int autoRefreshRetrySeconds = 1800;
 
+  static const int defaultCoversPerRefresh = 300;
+
+  /// This many of the newest favorites get an embedding of their cover. Older ones keep theirs.
+  static const int coverFavoritesTarget = 600;
+
+  /// A cover that couldn't be loaded is tried again after this long
+  static const int coverRetrySeconds = 7 * secondsPerDay;
+
+  /// Instead of [coverRetrySeconds] after the first failure of a cover, if no other one worked after it: it may have been the network
+  static const int coverFirstRetrySeconds = 6 * 3600;
+
+  /// After this many failures in a row the problem isn't the covers and the run stops
+  static const int coverMaxFailuresInARow = 8;
+
+  /// The covers are paused when the app ended this often in a row while the model was loaded or used for the first time, probably by a
+  /// crash of its runtime
+  static const int coverMaxUnfinishedStarts = 3;
+
+  /// Between two downloads of covers
+  static const int coverDownloadIntervalMs = 400;
+
+  /// Embedded favorites and others a cover head is trained with
+  static const int coverMinPositives = 100;
+  static const int coverMinNegatives = 200;
+  static const int coverMaxPositives = 800;
+  static const int coverMaxNegatives = 2400;
+
+  /// The number of embedded favorites or others must have grown by this fraction to make a new training due before [retrainAfterSeconds]
+  static const double coverRetrainGrowth = 0.1;
+
+  /// Ridge penalty per training sample: lambda = this * (positives + negatives). Matched a logistic regression offline at every size,
+  /// a constant one didn't.
+  static const double coverRidgeLambdaPerSample = 3;
+  static const double coverMinStd = 1e-6;
+
+  /// Fewer scored covers than this don't change the ranking
+  static const int coverMinScored = 30;
+
+  /// Standard deviation of what the covers add, relative to the one of the tag scores
+  static const double coverWeight = 0.5;
+
+  /// An imported model must reproduce the reference embedding at least this well
+  static const double coverMinSelfTestCosine = 0.99;
+
   static const int secondsPerDay = 86400;
 
   static const String backgroundAsset = 'assets/fork/rec_background_zh.jsonl.gz';
@@ -121,4 +165,20 @@ class RecKvKeys {
 
   /// When a refresh last started by itself, whatever became of it
   static const String lastAutoRefreshAt = 'last_auto_refresh_at';
+
+  /// Number of the last training of the cover head, whatever became of the head
+  static const String coverHeadVersion = 'cover_head_version';
+  static const String coverHeadMeta = 'cover_head_meta';
+
+  /// Mean, inverse standard deviation and weights as float64, one after the other, in base64
+  static const String coverHeadVectors = 'cover_head_vectors';
+
+  /// Technical text, exists if the covers failed in the last refresh
+  static const String coverLastError = 'cover_last_error';
+
+  /// Exists while the cover model is loaded or used for the first time in a run. Found at the start of a run, the app ended meanwhile.
+  static const String coverStarting = 'cover_starting';
+
+  /// How often in a row that happened
+  static const String coverUnfinishedStarts = 'cover_unfinished_starts';
 }

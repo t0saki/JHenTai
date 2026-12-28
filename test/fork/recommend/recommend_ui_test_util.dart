@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/model/jh_layout.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -147,6 +149,32 @@ class FakeRecommendService extends RecommendService {
 
   @override
   Future<void> markOpened(int gid) async => calls.add('markOpened($gid)');
+
+  /// What the cover model does, throws if set to an error
+  Object coverModelResult = (cosine: 0.99991, medianMs: 210);
+
+  @override
+  Future<RecCoverSelfTestResult> testCoverModel() async {
+    calls.add('testCoverModel');
+    return coverModelResult is RecCoverSelfTestResult ? coverModelResult as RecCoverSelfTestResult : throw coverModelResult;
+  }
+
+  @override
+  Future<void> importCoverModel(String path) async {
+    calls.add('importCoverModel($path)');
+    if (coverModelResult is! RecCoverSelfTestResult) {
+      throw coverModelResult;
+    }
+  }
+
+  @override
+  Future<void> setUseCovers(bool value) async {
+    calls.add('setUseCovers($value)');
+    await recommendSetting.saveUseCovers(value);
+  }
+
+  @override
+  Future<void> useBuiltInCoverModel() async => calls.add('useBuiltInCoverModel');
 }
 
 /// With 5 digits, which makes the tokens valid ones

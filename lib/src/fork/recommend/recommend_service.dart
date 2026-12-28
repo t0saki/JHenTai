@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_fusion.dart';
 import 'package:jhentai/src/fork/recommend/rec_background.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_dao.dart';
@@ -32,7 +35,7 @@ import 'package:jhentai/src/setting/user_setting.dart';
 
 RecommendService recommendService = RecommendService();
 
-enum RecPhase { idle, syncingFavorites, crawlingFeed, fetchingMetadata, training, scoring, coolingDown, error }
+enum RecPhase { idle, syncingFavorites, crawlingFeed, fetchingMetadata, training, scoring, embeddingCovers, coolingDown, error }
 
 /// How a run ended
 enum RecRunResult {
@@ -79,6 +82,7 @@ class RecStats {
   /// Whether a full favorites walk is under way or due, the next refresh goes on with it
   final bool isFavoriteWalkPending;
   final int? lastRefreshAt;
+  final RecCoverStats covers;
 
   const RecStats({
     this.favorites = 0,
@@ -89,15 +93,17 @@ class RecStats {
     this.favoritesSyncedAt,
     this.isFavoriteWalkPending = false,
     this.lastRefreshAt,
+    this.covers = const RecCoverStats(),
   });
 
   bool get isInitialSyncDone => favoritesSyncedAt != null;
 }
 
-/// [display] is the value the list is ordered by: [score] plus the bonus for new uploads
+/// [score] is the tag score plus what the cover adds. [display] is the value the list is ordered by: [score] plus the bonus for new uploads
 typedef RecRankedGallery = ({RecGallery gallery, double score, double display});
 
-typedef RecExplanation = ({double score, List<RecFeatureWeight> positive, List<RecFeatureWeight> negative});
+/// [cover] is the part of [score] that comes from the cover, null if the cover doesn't count
+typedef RecExplanation = ({double score, double? cover, List<RecFeatureWeight> positive, List<RecFeatureWeight> negative});
 
 typedef RecTrainer = Future<TrainingOutput> Function(TrainingInput input);
 
@@ -123,11 +129,14 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   static const int _rankingChunk = 500;
 
+  static const int _maxCoverErrorLength = 200;
+
   final RecDao _dao;
   final RecRequestGate _gate;
   final RecFavoriteSync _favoriteSync;
   final RecMetadataSync _metadataSync;
   final RecFeedCrawl _feedCrawl;
+  final RecCoverBranch _coverBranch;
   final int? Function() _memberId;
   final Future<Uint8List> Function() _loadBackground;
   final RecTrainer _train;
@@ -147,6 +156,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   /// False for a run without requests, a refresh can't join it
   bool _isRunRefresh = false;
   RecCancelToken? _cancelToken;
+
+  /// Ends only the covers of the current run
+  RecCancelToken? _coverCancelToken;
 
   /// The account the current run works for
   int? _runMember;
@@ -171,6 +183,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     RecFavoriteSync? favoriteSync,
     RecMetadataSync? metadataSync,
     RecFeedCrawl? feedCrawl,
+    RecCoverBranch? coverBranch,
     int? Function()? memberId,
     Future<Uint8List> Function()? loadBackground,
     RecTrainer? train,
@@ -180,6 +193,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         _favoriteSync = favoriteSync ?? recFavoriteSync,
         _metadataSync = metadataSync ?? recMetadataSync,
         _feedCrawl = feedCrawl ?? recFeedCrawl,
+        _coverBranch = coverBranch ?? RecCoverBranch(dao: dao ?? recDao),
         _memberId = memberId ?? (() => userSetting.ipbMemberId.value),
         _loadBackground = loadBackground ?? loadBackgroundGz,
         _train = train ?? trainModelInIsolate,
@@ -446,26 +460,37 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     }
 
     /// Goes round again only if the user edited the feed after it was read
-    bool isFeedOutdated = true;
-    while (isFeedOutdated) {
+    (Object, StackTrace)? trainingFailure;
+    run.coversLeft = recommendSetting.coversPerRefresh.value;
+    do {
       run.feedGeneration = null;
       try {
-        await _refreshOnce(run, forceFull: forceFull);
-        isFeedOutdated = run.feedGeneration != _feedGeneration;
+        trainingFailure = await _refreshOnce(run, forceFull: forceFull);
+        if (run.feedGeneration == _feedGeneration) {
+          /// The covers take minutes and need nothing of the site's pages: if the app is closed meanwhile, the refresh counts nevertheless
+          if (trainingFailure == null) {
+            await _dao.setKvInt(RecKvKeys.lastRefreshAt, _gate.nowSeconds);
+            await _readStats();
+          }
+          await _processCovers(run);
+        }
       } on RecSyncException catch (e) {
-        isFeedOutdated = run.feedGeneration != null && run.feedGeneration != _feedGeneration;
+        bool isFeedOutdated = run.feedGeneration != null && run.feedGeneration != _feedGeneration;
         if (e.reason != RecStopReason.cancelled || !run.isWanted || !isFeedOutdated) {
           rethrow;
         }
       }
       forceFull = false;
-    }
+    } while (run.feedGeneration != _feedGeneration);
 
-    await _dao.setKvInt(RecKvKeys.lastRefreshAt, _gate.nowSeconds);
+    if (trainingFailure != null) {
+      Error.throwWithStackTrace(trainingFailure.$1, trainingFailure.$2);
+    }
     return RecRunResult.completed;
   }
 
-  Future<void> _refreshOnce(_Run run, {required bool forceFull}) async {
+  /// Returns the error of a failed training, everything else was done nevertheless
+  Future<(Object, StackTrace)?> _refreshOnce(_Run run, {required bool forceFull}) async {
     _enterPhase(RecPhase.syncingFavorites);
     await _favoriteSync.sync(forceFull: forceFull, onProgress: _onProgress, cancelToken: run.token);
     await _readStats();
@@ -498,13 +523,12 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     } on RecSyncException {
       rethrow;
     } catch (e, s) {
+      log.warning('Recommender training failed, go on with the previous model', e);
       trainingFailure = (e, s);
     }
     await _scoreCandidates(run);
     await _pruneCandidates(run);
-    if (trainingFailure != null) {
-      Error.throwWithStackTrace(trainingFailure.$1, trainingFailure.$2);
-    }
+    return trainingFailure;
   }
 
   /// Returns false if there are too few favorites. Without [force], only trains when due.
@@ -573,6 +597,64 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     }
   }
 
+  /// Only the end of the whole run gets out of here: without the covers everything works as if they were switched off.
+  ///
+  /// Switching them off ends this quietly, and so does a new feed, which must not wait for minutes. What is left of the budget is for the
+  /// next round then.
+  Future<void> _processCovers(_Run run) async {
+    if (recommendSetting.useCovers.isFalse) {
+      return;
+    }
+
+    RecCancelToken token = _coverCancelToken = RecCancelToken();
+    unawaited(run.token.whenCancelled.then((_) => token.cancel()));
+    int budget = run.coversLeft;
+    Object? failure;
+    try {
+      await _coverBranch.run(
+        budget: budget,
+        now: _gate.nowSeconds,
+        check: () {
+          run.check();
+          if (token.isCancelled || recommendSetting.useCovers.isFalse || run.feedGeneration != _feedGeneration) {
+            throw const RecSyncException(RecStopReason.cancelled, 'The covers were switched off or the feed was changed');
+          }
+        },
+        cancelToken: token,
+        onEmbedding: () => _enterPhase(RecPhase.embeddingCovers),
+        onProgress: (progress) {
+          run.coversLeft = budget - progress.done;
+          _onProgress(progress);
+        },
+        onScored: () => update([rankingId]),
+      );
+    } on RecSyncException catch (e) {
+      if (e.reason == RecStopReason.cancelled) {
+        run.check();
+        log.info('The covers were stopped');
+        return;
+      }
+      failure = e;
+      log.warning('Recommender failed to process covers', e);
+    } catch (e, s) {
+      failure = e;
+      log.error('Recommender failed to process covers', e, s);
+    } finally {
+      _coverCancelToken = null;
+    }
+
+    try {
+      if (failure == null) {
+        await _dao.deleteKv(RecKvKeys.coverLastError);
+      } else {
+        String text = failure.toString().replaceAll(RegExp(r'\s+'), ' ');
+        await _dao.setKv(RecKvKeys.coverLastError, text.length > _maxCoverErrorLength ? '${text.substring(0, _maxCoverErrorLength)}...' : text);
+      }
+    } catch (e, s) {
+      log.error('Record the result of the covers failed', e, s);
+    }
+  }
+
   Future<void> _pruneCandidates(_Run run) async {
     run.check();
     int before = pruneBefore(now: _gate.nowSeconds, retentionDays: recommendSetting.retentionDays.value, trainedAt: _modelMeta?.trainedAt);
@@ -623,6 +705,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
       return false;
     }
     _feedGeneration++;
+    _coverCancelToken?.cancel();
 
     try {
       if (await _ensureAccount() == null) {
@@ -647,10 +730,13 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     }
 
     int now = _gate.nowSeconds;
-    List<({int gid, double score, double display})> keys = [
-      for (({int gid, double score, int posted}) key in await _dao.listRankedKeys())
-        (gid: key.gid, score: key.score, display: displayScore(key.score, posted: key.posted, now: now)),
-    ]..sort((a, b) {
+    List<({int gid, double score, int posted})> candidates = await _dao.listRankedKeys();
+    Map<int, double> covers = await _coverContributions(candidates);
+    List<({int gid, double score, double display})> keys = candidates.map((key) {
+      double score = key.score + (covers[key.gid] ?? 0);
+      return (gid: key.gid, score: score, display: displayScore(score, posted: key.posted, now: now));
+    }).toList()
+      ..sort((a, b) {
         int result = b.display.compareTo(a.display);
         return result != 0 ? result : b.gid.compareTo(a.gid);
       });
@@ -671,6 +757,57 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     return ranking;
   }
 
+  /// See [coverContributions]. Empty if the covers are switched off or their scores can't be read.
+  Future<Map<int, double>> _coverContributions(List<({int gid, double score, int posted})> candidates) async {
+    if (recommendSetting.useCovers.isFalse) {
+      return const {};
+    }
+    try {
+      return coverContributions(tagScores: {for (var candidate in candidates) candidate.gid: candidate.score}, coverScores: await _coverBranch.loadScores());
+    } catch (e, s) {
+      log.error('Rank without covers', e, s);
+      return const {};
+    }
+  }
+
+  /// Switching the covers off also stops those of the current run. Switching them on ends a pause after crashes.
+  Future<void> setUseCovers(bool value) async {
+    await recommendSetting.saveUseCovers(value);
+    if (!value) {
+      _coverCancelToken?.cancel();
+      return;
+    }
+    try {
+      await _coverBranch.forgetCrashes();
+      await _readStats();
+    } catch (e, s) {
+      log.error('End the pause of the covers failed', e, s);
+    }
+  }
+
+  /// Compares the cover model on this device with the reference. Throws what went wrong. A good result ends a pause after crashes.
+  Future<RecCoverSelfTestResult> testCoverModel() async {
+    RecCoverSelfTestResult result = await _coverBranch.selfTest();
+    await _readStats();
+    return result;
+  }
+
+  /// Ranks with the cover model in the file at [path] from now on. See [RecCoverBranch.importModel] for what it throws.
+  Future<void> importCoverModel(String path) => _switchCoverModel(() => _coverBranch.importModel(File(path)));
+
+  Future<void> useBuiltInCoverModel() => _switchCoverModel(_coverBranch.useBuiltInModel);
+
+  Future<void> _switchCoverModel(Future<void> Function() action) async {
+    await _exclusively(() async {
+      await action();
+
+      /// It was about the other model
+      await _dao.deleteKv(RecKvKeys.coverLastError);
+    });
+    await _readStats();
+    update([rankingId]);
+  }
+
   /// Why a gallery is where it is. Null without a model, or if the gallery isn't known with its tags.
   Future<RecExplanation?> explain(int gid) async {
     if (await _ensureAccount() == null) {
@@ -683,7 +820,8 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     }
     List<String> features = extractFeatures(gallery.item);
     ({List<RecFeatureWeight> positive, List<RecFeatureWeight> negative}) reasons = model.explain(features);
-    return (score: model.score(features), positive: reasons.positive, negative: reasons.negative);
+    double? cover = (await _coverContributions(await _dao.listRankedKeys()))[gid];
+    return (score: model.score(features) + (cover ?? 0), cover: cover, positive: reasons.positive, negative: reasons.negative);
   }
 
   /// The strongest features of the model in both directions, strongest first. Empty without a model.
@@ -889,6 +1027,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         favoritesSyncedAt: await _dao.getKvInt(RecKvKeys.favFullDoneAt),
         isFavoriteWalkPending: await _dao.getKv(RecKvKeys.favFullCursor) != null,
         lastRefreshAt: await _dao.getKvInt(RecKvKeys.lastRefreshAt),
+        covers: await _readCoverStats(),
       );
       modelMeta = await _dao.loadModelMeta();
     }
@@ -900,6 +1039,15 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
       update([statsId]);
     }
   }
+
+  Future<RecCoverStats> _readCoverStats() async {
+    try {
+      return await _coverBranch.loadStats();
+    } catch (e, s) {
+      log.error('Read the state of the covers failed', e, s);
+      return const RecCoverStats();
+    }
+  }
 }
 
 class _Run {
@@ -908,6 +1056,9 @@ class _Run {
 
   /// Value of the feed counter when the feed was read, null before that
   int? feedGeneration;
+
+  /// How many covers may still be embedded, in all rounds together
+  int coversLeft = 0;
 
   _Run(this.token, this._isSameAccount);
 

@@ -16,18 +16,23 @@ class RecDatabase extends GeneratedDatabase {
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
 
   @override
   MigrationStrategy get migration {
     return MigrationStrategy(
-      onCreate: (Migrator m) async {
-        /// The version is written after this callback: killed in between, the statements run again on the next start
-        for (String statement in _schema) {
-          await customStatement(statement);
-        }
-      },
+      onCreate: (Migrator m) => _createMissing(),
+
+      /// So far a new version only means new tables. 2: rec_cover
+      onUpgrade: (Migrator m, int from, int to) => _createMissing(),
     );
+  }
+
+  /// The version is written afterwards: killed in between, the statements run again on the next start
+  Future<void> _createMissing() async {
+    for (String statement in _schema) {
+      await customStatement(statement);
+    }
   }
 
   static const List<String> _schema = [
@@ -67,6 +72,16 @@ class RecDatabase extends GeneratedDatabase {
     'CREATE TABLE IF NOT EXISTS rec_weight (feature TEXT PRIMARY KEY, weight REAL NOT NULL)',
     'CREATE TABLE IF NOT EXISTS rec_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS rec_hh (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL, resolution TEXT NOT NULL)',
+    '''
+    CREATE TABLE IF NOT EXISTS rec_cover (
+      gid INTEGER PRIMARY KEY,
+      model TEXT NOT NULL,
+      emb BLOB,
+      failed_at INTEGER,
+      score REAL,
+      scored_head INTEGER,
+      at INTEGER NOT NULL
+    )''',
     'CREATE INDEX IF NOT EXISTS rec_candidate_state_score ON rec_candidate (state, score)',
     'CREATE INDEX IF NOT EXISTS rec_gallery_posted ON rec_gallery (posted)',
   ];

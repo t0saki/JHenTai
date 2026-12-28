@@ -206,7 +206,7 @@ class RecommendPageLogic extends BasePageLogic {
       }
       List<RecFeatureText> positive = await describeRecFeatures(explanation.positive);
       List<RecFeatureText> negative = await describeRecFeatures(explanation.negative);
-      await Get.dialog(RecommendExplainDialog(score: explanation.score, positive: positive, negative: negative));
+      await Get.dialog(RecommendExplainDialog(score: explanation.score, cover: explanation.cover, positive: positive, negative: negative));
     } catch (e, s) {
       log.error('Explain ${gallery.gid} failed', e, s);
       toast('failed'.tr);

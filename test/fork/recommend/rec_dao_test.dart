@@ -40,7 +40,7 @@ void main() {
         ).get())
             .map((row) => row.read<String>('name'))
             .toList();
-    expect(await names('table'), ['rec_candidate', 'rec_favorite', 'rec_gallery', 'rec_hh', 'rec_kv', 'rec_weight']);
+    expect(await names('table'), ['rec_candidate', 'rec_cover', 'rec_favorite', 'rec_gallery', 'rec_hh', 'rec_kv', 'rec_weight']);
     expect(await names('index'), ['rec_candidate_state_score', 'rec_gallery_posted']);
   });
 

@@ -7,10 +7,13 @@ import 'package:jhentai/src/utils/route_util.dart';
 /// Which features speak for a gallery and which against it
 class RecommendExplainDialog extends StatelessWidget {
   final double score;
+
+  /// What the cover adds to [score], null if it doesn't count
+  final double? cover;
   final List<RecFeatureText> positive;
   final List<RecFeatureText> negative;
 
-  const RecommendExplainDialog({super.key, required this.score, required this.positive, required this.negative});
+  const RecommendExplainDialog({super.key, required this.score, this.cover, required this.positive, required this.negative});
 
   @override
   Widget build(BuildContext context) {
@@ -22,6 +25,7 @@ class RecommendExplainDialog extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text('${'score'.tr}: ${score.toStringAsFixed(2)}'),
+            if (cover != null) Text('${'recommendCoverPart'.tr}: ${formatRecWeight(cover!)}'),
             const SizedBox(height: 12),
             if (positive.isEmpty && negative.isEmpty) Text('recommendNoReason'.tr),
             Wrap(

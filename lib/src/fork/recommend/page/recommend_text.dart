@@ -30,6 +30,7 @@ String describeRecProgress(RecommendService service) {
     RecPhase.fetchingMetadata => 'recommendFetchingMetadata'.tr,
     RecPhase.training => 'recommendTraining'.tr,
     RecPhase.scoring => 'recommendScoring'.tr,
+    RecPhase.embeddingCovers => 'recommendEmbeddingCovers'.tr,
 
     /// How the previous run ended, this one is about to begin
     RecPhase.idle || RecPhase.coolingDown || RecPhase.error => 'recommendPreparing'.tr,
