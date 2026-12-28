@@ -746,7 +746,7 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
 
     log.info('HH Download: ${state.galleryUrl.gid}, resolution: $resolution');
 
-    String result;
+    ({bool success, String message}) result;
     try {
       result = await ehRequest.requestHHDownload(
         url: state.galleryDetails!.archivePageUrl,
@@ -767,7 +767,12 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
       return;
     }
 
-    toast(result, isShort: false);
+    if (result.success) {
+      toast(result.message, isShort: false);
+    } else {
+      log.error('H@H download rejected: ${result.message}');
+      snack('failed'.tr, result.message.tr, isShort: false);
+    }
   }
 
   void searchSimilar() {

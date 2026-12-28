@@ -882,10 +882,23 @@ class EHSpiderParser {
     );
   }
 
-  static String downloadHHPage2Result(Headers headers, dynamic data) {
+  /// Runs in an isolate without translations, so the message is either the server's own text or a locale key.
+  static ({bool success, String message}) downloadHHPage2Result(Headers headers, dynamic data) {
     Document document = parse(data as String);
 
-    return document.querySelector('#db > p')?.text ?? '';
+    List<String> lines = document.querySelectorAll('#db > p').map((p) => p.text.trim()).where((text) => text.isNotEmpty).toList();
+    String message = lines.isNotEmpty ? lines.join('\n') : (document.body?.text.trim() ?? '');
+
+    if (message.contains('download has been queued for client')) {
+      return (success: true, message: lines.isNotEmpty ? lines.first : message);
+    }
+
+    /// The archiver page came back, which means the server ignored the download command
+    if (message.isEmpty || message.contains('Current Funds')) {
+      return (success: false, message: 'hhRequestNotAccepted');
+    }
+
+    return (success: false, message: message);
   }
 
   static List<EHRawTag> tagSuggestion2TagList(Headers headers, dynamic data) {

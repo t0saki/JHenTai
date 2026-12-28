@@ -4,9 +4,13 @@
 import 'package:flutter/foundation.dart';
 
 class ForkLocaleText {
-  static const Map<String, String> _enUS = {};
+  static const Map<String, String> _enUS = {
+    'hhRequestNotAccepted': 'H@H request was not accepted by the server',
+  };
 
-  static const Map<String, String> _zhCN = {};
+  static const Map<String, String> _zhCN = {
+    'hhRequestNotAccepted': 'H@H 请求未被服务器接受',
+  };
 
   static const Map<String, String> _zhTW = {};
 

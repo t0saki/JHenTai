@@ -435,6 +435,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> requestSubmitRating<T>(int gid, String token, int apiuid, String apikey, int rating, HtmlParser<T> parser) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'apikey': apikey,
         'apiuid': apiuid,
@@ -742,6 +743,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> voteTag<T>(int gid, String token, int apiuid, String apikey, String tag, bool isVotingUp, {HtmlParser<T>? parser}) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'apikey': apikey,
         'apiuid': apiuid,
@@ -758,6 +760,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> voteComment<T>(int gid, String token, int apiuid, String apikey, int commentId, bool isVotingUp, {HtmlParser<T>? parser}) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'apikey': apikey,
         'apiuid': apiuid,
@@ -774,6 +777,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> requestTagSuggestion<T>(String keyword, HtmlParser<T> parser) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'method': "tagsuggest",
         'text': keyword,

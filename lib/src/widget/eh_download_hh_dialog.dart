@@ -7,7 +7,6 @@ import 'package:jhentai/src/utils/route_util.dart';
 
 import '../config/ui_config.dart';
 import '../exception/eh_site_exception.dart';
-import '../exception/upload_exception.dart';
 import '../model/gallery_hh_archive.dart';
 import '../model/gallery_hh_info.dart';
 import '../network/eh_request.dart';
@@ -56,18 +55,11 @@ class _EHDownloadHHDialogState extends State<EHDownloadHHDialog> {
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
         if (hhInfo.creditCount != null && hhInfo.gpCount != null) EHAsset(gpCount: hhInfo.gpCount!, creditCount: hhInfo.creditCount!),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [_HHDownloadButtonSet(archive: hhInfo.archives[0]), _HHDownloadButtonSet(archive: hhInfo.archives[1])],
-        ).marginOnly(top: 16),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [_HHDownloadButtonSet(archive: hhInfo.archives[2]), _HHDownloadButtonSet(archive: hhInfo.archives[3])],
-        ),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [_HHDownloadButtonSet(archive: hhInfo.archives[4]), if (hhInfo.archives.length >= 6) _HHDownloadButtonSet(archive: hhInfo.archives[5])],
-        ),
+        for (int i = 0; i < hhInfo.archives.length; i += 2)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: hhInfo.archives.skip(i).take(2).map((archive) => _HHDownloadButtonSet(archive: archive)).toList(),
+          ).marginOnly(top: i == 0 ? 16 : 0),
       ],
     );
   }
@@ -77,6 +69,9 @@ class _EHDownloadHHDialogState extends State<EHDownloadHHDialog> {
 
     try {
       hhInfo = await ehRequest.get(url: widget.archivePageUrl, parser: EHSpiderParser.archivePage2HHInfo);
+      if (hhInfo.archives.isEmpty) {
+        throw StateError('No H@H archive found in archiver page');
+      }
     } on DioException catch (e) {
       log.error('Get H@H download info failed', e.errorMsg);
       snack('failed'.tr, e.errorMsg ?? '');
@@ -87,11 +82,10 @@ class _EHDownloadHHDialogState extends State<EHDownloadHHDialog> {
       snack('failed'.tr, e.message);
       setStateSafely(() => loadingState = LoadingState.error);
       return;
-    } on NotUploadException catch (_) {
-      snack('Get H@H download info failed', 'parseGalleryArchiveFailed'.tr);
-      if (mounted) {
-        setState(() => loadingState = LoadingState.error);
-      }
+    } catch (e, s) {
+      log.error('Get H@H download info failed', e, s);
+      snack('failed'.tr, 'parseGalleryArchiveFailed'.tr);
+      setStateSafely(() => loadingState = LoadingState.error);
       return;
     }
 
