@@ -35,7 +35,7 @@ List<String> extractFeatures(RecItem item) {
   }
 
   for (String title in [item.title, item.titleJpn]) {
-    for (RegExpMatch match in _bracketToken.allMatches(_unescapeHtml(title))) {
+    for (RegExpMatch match in _bracketToken.allMatches(unescapeHtml(title))) {
       String token = _foldFullWidth(match.group(1)!.toLowerCase()).trim();
       if (token.isNotEmpty) {
         features.add('b:$token');
@@ -55,7 +55,7 @@ List<String> extractFeatures(RecItem item) {
 int pageBucket(int pages) => _pageBucketEdges.where((edge) => edge <= pages).length;
 
 /// gdata and the background sample escape titles, list pages don't
-String _unescapeHtml(String s) => s.contains('&') ? s.replaceAllMapped(_htmlEntity, (match) => _htmlEntities[match.group(0)]!) : s;
+String unescapeHtml(String s) => s.contains('&') ? s.replaceAllMapped(_htmlEntity, (match) => _htmlEntities[match.group(0)]!) : s;
 
 String _foldFullWidth(String s) {
   return s.replaceAllMapped(_fullWidth, (match) {

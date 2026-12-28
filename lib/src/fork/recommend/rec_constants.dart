@@ -36,6 +36,38 @@ class RecConstants {
   /// An entry gdata answered with an error is asked for again after this long
   static const int metadataRetrySeconds = 30 * secondsPerDay;
 
+  /// How long nothing is requested after the site refused us
+  static const int cooldownSeconds = 6 * 3600;
+
+  /// Attempts of the same request, including the first one
+  static const int maxAttemptsPerRequest = 3;
+
+  /// Requests of one full favorites run, including retries. A longer walk goes on in the next run.
+  static const int maxFullFavoriteRequests = 400;
+
+  /// An incremental sync that doesn't get to known favorites within this many pages gives way to a full sync
+  static const int maxIncrementalFavoritePages = 5;
+
+  /// Limit of the gdata API
+  static const int metadataBatchSize = 25;
+
+  /// Requests of one metadata run, including retries. The rest is fetched by the next run.
+  static const int maxMetadataRequests = 1000;
+
+  static const int firstFeedCrawlPages = 5;
+  static const int defaultFeedPagesPerRefresh = 8;
+
+  /// Whatever the setting says
+  static const int maxFeedPagesPerRefresh = 16;
+
+  /// A gallery below the high-water mark is new if it was posted this recently: gids are given to uploads before they are published.
+  /// Must be shorter than the candidate retention, so that pruned candidates don't come back.
+  static const int feedLateUploadSeconds = 14 * secondsPerDay;
+
+  static const int maxCreatorPagesPerRefresh = 2;
+  static const int creatorPoolSize = 60;
+  static const int creatorRecrawlSeconds = 21 * secondsPerDay;
+
   static const int secondsPerDay = 86400;
 
   static const String backgroundAsset = 'assets/fork/rec_background_zh.jsonl.gz';
@@ -48,9 +80,16 @@ class RecKvKeys {
   static const String modelVersion = 'model_version';
   static const String modelMeta = 'model_meta';
 
+  /// Exists while a full favorites walk is due or under way. The page to go on with, '' for the first one.
   static const String favFullCursor = 'fav_full_cursor';
   static const String favFullSeq = 'fav_full_seq';
   static const String favFullDoneAt = 'fav_full_done_at';
+
+  /// Favorites added and removed since the last training
+  static const String favChanges = 'fav_changes';
+
+  /// The feed the high-water mark and the fresh candidates belong to
+  static const String feedSignature = 'feed_signature';
   static const String feedHighWater = 'feed_high_water';
   static const String creatorCrawled = 'creator_crawled';
   static const String cooldownUntil = 'cooldown_until';
