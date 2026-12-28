@@ -63,7 +63,7 @@ class RecMetadataSync {
       unavailable += missing.length;
       onProgress?.call((done: fetched + unavailable, total: total));
 
-      /// 25 dead galleries in a row are unlikely. If gdata has a problem instead, only this batch is put off for 30 days.
+      /// 25 dead galleries in a row are unlikely. If gdata has a problem instead, only this batch is put off.
       if (usable.isEmpty && batch.length == RecConstants.metadataBatchSize) {
         log.warning('gdata has no data of a whole batch, stop for now');
         return _finish(completed: false, fetched: fetched, unavailable: unavailable);

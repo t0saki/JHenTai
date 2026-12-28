@@ -33,7 +33,9 @@ class RecConstants {
   static const double explainMinPositive = 0.25;
   static const double explainMaxNegative = -0.5;
 
-  /// An entry gdata answered with an error is asked for again after this long
+  /// A gallery gdata has no data of is asked for again after this long, but the first time it may just have been a problem of the site.
+  /// Shorter than [autoRefreshIntervalSeconds] or equal, so that the next automatic refresh does it.
+  static const int metadataFirstRetrySeconds = 6 * 3600;
   static const int metadataRetrySeconds = 30 * secondsPerDay;
 
   /// How long nothing is requested after the site refused us
@@ -94,6 +96,12 @@ class RecKvKeys {
   /// Exists while a full favorites walk is due or under way. The page to go on with, '' for the first one.
   static const String favFullCursor = 'fav_full_cursor';
   static const String favFullSeq = 'fav_full_seq';
+
+  /// Name of the [FavoriteSortOrder] of the walk, its cursor means nothing in another one. Missing while unknown.
+  static const String favFullOrder = 'fav_full_order';
+
+  /// Exists if the walk was started again because it ended with an empty page
+  static const String favFullRepeated = 'fav_full_repeated';
   static const String favFullDoneAt = 'fav_full_done_at';
 
   /// Favorites added and removed since the last training

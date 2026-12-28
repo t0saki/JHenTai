@@ -96,7 +96,7 @@ void main() {
       expect(await dao.countMissingMetadata(now: 0), 4);
     });
 
-    test('unavailable galleries are retried after 30 days only', () async {
+    test('unavailable galleries are retried after 6 hours, then after 30 days', () async {
       await dao.upsertFavorites([favorite(1, 0), favorite(2, 1)]);
       await feed([3], fetchedAt: RecGallery.provisional);
       await dao.upsertGalleries([buildRecGallery(2, tags: ['female:a'])]);
@@ -105,11 +105,17 @@ void main() {
       expect((await dao.getGallery(1))!.hasMetadata, isFalse);
       expect((await dao.getGallery(3))!.hasMetadata, isFalse);
       expect((await dao.getGallery(2))!.item.tags, ['female:a']);
-      expect(await missing(now: 130 * day), isEmpty);
-      expect(await missing(now: 130 * day + 1), [3, 1]);
+      const int firstRetry = 100 * day + 6 * 3600;
+      expect(await missing(now: firstRetry), isEmpty);
+      expect(await missing(now: firstRetry + 1), [3, 1]);
 
-      await dao.markMetadataUnavailable([(gid: 1, token: 'token1')], now: 131 * day);
-      expect(await missing(now: 131 * day), [3]);
+      await dao.markMetadataUnavailable([(gid: 1, token: 'token1')], now: firstRetry + 1);
+      expect(await missing(now: 130 * day), [3]);
+      expect(await missing(now: firstRetry + 1 + 30 * day), [3]);
+      expect(await missing(now: firstRetry + 2 + 30 * day), [3, 1]);
+
+      await dao.markMetadataUnavailable([(gid: 1, token: 'token1')], now: 140 * day);
+      expect(await missing(now: 170 * day), [3]);
     });
   });
 
@@ -242,6 +248,23 @@ void main() {
       expect(await dao.deleteCandidatesInState(RecCandidateState.fresh), 1);
       expect((await dao.getGalleries([3, 4])).map((g) => g.gid), [3]);
     });
+  });
+
+  test('a dismissed candidate outlives the retention: it stays dismissed and a negative', () async {
+    await feed([1, 2], now: 10);
+    await dao.setCandidateState(1, RecCandidateState.dismissed);
+    expect(await dao.pruneCandidates(firstSeenBefore: 20), 1);
+
+    expect(await feed([1, 2], now: 30), 1);
+    expect((await dao.getCandidate(1))!.state, RecCandidateState.dismissed);
+    expect((await dao.loadTrainingInput(backgroundGz: Uint8List(0), now: 40)).dismissed.map((i) => i.gid), [1]);
+  });
+
+  test('the rank of a favorite is dense whatever its position', () async {
+    await dao.upsertFavorites([favorite(1, 1000000007), favorite(2, -5), favorite(3, 40), favorite(4, 1000000000)]);
+    await dao.upsertGalleries([for (int gid in [1, 2, 3, 4]) buildRecGallery(gid)]);
+    TrainingInput input = await dao.loadTrainingInput(backgroundGz: Uint8List(0), now: 0);
+    expect({for (var f in input.favorites) f.item.gid: f.rank}, {2: 0, 3: 1, 4: 2, 1: 3});
   });
 
   test('training input', () async {

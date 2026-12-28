@@ -43,11 +43,18 @@ class RecFavoriteSync {
   Future<void> scheduleFullSync() {
     return dao.transaction(() async {
       if (await dao.getKv(RecKvKeys.favFullCursor) == null) {
-        await dao.beginFavoriteWalk();
-        await dao.setKv(RecKvKeys.favFullCursor, '');
-        await dao.setKvInt(RecKvKeys.favFullSeq, 0);
+        await _beginWalk();
       }
     });
+  }
+
+  /// From the first page, also when a walk is under way: what it has seen counts as unseen again
+  Future<void> _beginWalk() async {
+    await dao.beginFavoriteWalk();
+    await dao.setKv(RecKvKeys.favFullCursor, '');
+    await dao.setKvInt(RecKvKeys.favFullSeq, 0);
+    await dao.deleteKv(RecKvKeys.favFullOrder);
+    await dao.deleteKv(RecKvKeys.favFullRepeated);
   }
 
   Future<FavoriteSyncResult> _syncFully(RecProgressCallback? onProgress, RecCancelToken? cancelToken) async {
@@ -57,6 +64,7 @@ class RecFavoriteSync {
     int seq = await dao.getKvInt(RecKvKeys.favFullSeq) ?? 0;
     int added = 0;
     Set<String> visitedCursors = {cursor};
+    bool isOrderChanged = false;
     RecRequestBudget budget = RecRequestBudget(RecConstants.maxFullFavoriteRequests);
     log.info('Full favorites sync from ${cursor.isEmpty ? 'the start' : '$cursor, $seq done'}');
     onProgress?.call((done: seq, total: expectedTotal?.call()));
@@ -73,16 +81,41 @@ class RecFavoriteSync {
         rethrow;
       }
 
+      /// The user changed the sort order: going on from the cursor would leave out favorites, and then delete them
+      String? order = await dao.getKv(RecKvKeys.favFullOrder);
+      bool isOtherOrder = order != null && page.sortOrder != null && page.sortOrder!.name != order;
+      if (isOtherOrder && isOrderChanged) {
+        throw const RecSyncException(RecStopReason.unexpectedResponse, 'The sort order of the favorites keeps changing');
+      }
+
+      /// Nothing after the cursor: maybe it doesn't fit any more. Believed the second time, otherwise the walk might never end.
+      bool isEndDoubtful =
+          cursor.isNotEmpty && page.rows.isEmpty && page.nextCursor == null && await dao.getKv(RecKvKeys.favFullRepeated) == null;
+
+      if (isOtherOrder || isEndDoubtful) {
+        log.warning('Full favorites sync starts again after $seq: ${isOtherOrder ? 'the sort order was changed' : 'it ended with an empty page'}');
+        await dao.transaction(() async {
+          await _checkNotReset(cursor);
+          await _beginWalk();
+          if (!isOtherOrder) {
+            await dao.setKv(RecKvKeys.favFullRepeated, '1');
+          }
+        });
+        isOrderChanged = isOrderChanged || isOtherOrder;
+        cursor = '';
+        seq = 0;
+        visitedCursors = {cursor};
+        onProgress?.call((done: seq, total: expectedTotal?.call()));
+        continue;
+      }
+
       String? nextCursor = page.nextCursor;
       if (nextCursor != null && !visitedCursors.add(nextCursor)) {
         throw RecSyncException(RecStopReason.unexpectedResponse, 'Favorites paging goes in circles at $nextCursor');
       }
 
       ({int added, int removed}) change = await dao.transaction(() async {
-        /// The data may have been cleared during the request. Going on would leave out all favorites before this page.
-        if (await dao.getKv(RecKvKeys.favFullCursor) != cursor) {
-          throw const RecSyncException(RecStopReason.cancelled, 'Favorites sync was reset');
-        }
+        await _checkNotReset(cursor);
 
         int added = (await _unknownRows(page.rows)).length;
         int removed = 0;
@@ -91,6 +124,9 @@ class RecFavoriteSync {
         if (nextCursor != null) {
           await dao.setKv(RecKvKeys.favFullCursor, nextCursor);
           await dao.setKvInt(RecKvKeys.favFullSeq, seq + page.rows.length);
+          if (page.sortOrder != null) {
+            await dao.setKv(RecKvKeys.favFullOrder, page.sortOrder!.name);
+          }
         } else {
           /// Rather an error of the site than someone who removed all favorites
           if (seq + page.rows.length == 0 && await dao.countFavorites() > 0) {
@@ -99,6 +135,8 @@ class RecFavoriteSync {
           removed = await dao.finishFavoriteWalk();
           await dao.deleteKv(RecKvKeys.favFullCursor);
           await dao.deleteKv(RecKvKeys.favFullSeq);
+          await dao.deleteKv(RecKvKeys.favFullOrder);
+          await dao.deleteKv(RecKvKeys.favFullRepeated);
           await dao.setKvInt(RecKvKeys.favFullDoneAt, gate.nowSeconds);
         }
 
@@ -116,6 +154,13 @@ class RecFavoriteSync {
         return (isFull: true, completed: true, added: added, removed: change.removed);
       }
       cursor = nextCursor;
+    }
+  }
+
+  /// The data may have been cleared during the request. Going on would leave out all favorites before this page.
+  Future<void> _checkNotReset(String cursor) async {
+    if (await dao.getKv(RecKvKeys.favFullCursor) != cursor) {
+      throw const RecSyncException(RecStopReason.cancelled, 'Favorites sync was reset');
     }
   }
 

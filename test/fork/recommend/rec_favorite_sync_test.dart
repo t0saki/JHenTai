@@ -7,6 +7,7 @@ import 'package:jhentai/src/fork/recommend/rec_favorite_sync.dart';
 import 'package:jhentai/src/fork/recommend/rec_item.dart';
 import 'package:jhentai/src/fork/recommend/rec_site_parsers.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
+import 'package:jhentai/src/model/gallery_page.dart';
 
 import '../filter_test_util.dart';
 import 'rec_test_util.dart';
@@ -159,6 +160,107 @@ void main() {
       site = [];
       await expectLater(sync.sync(forceFull: true), throwsStop(RecStopReason.unexpectedResponse));
       expect(await stored(), before);
+    });
+
+    group('when the user changes the sort order', () {
+      /// gids by favorited time, the published time follows the gid
+      late List<int> byFavoritedTime;
+      late FavoriteSortOrder? order;
+
+      /// Like the site: a cursor is a position in the current order, whatever order it comes from
+      Future<FavoritePage> fetchInOrder(String? cursor) async {
+        requests.add(cursor);
+        onRequest(cursor);
+        List<int> gids = [...byFavoritedTime];
+        if (order == FavoriteSortOrder.publishedTime) {
+          gids.sort((a, b) => b.compareTo(a));
+        }
+        int start = cursor == null ? 0 : gids.indexOf(int.parse(cursor)) + 1;
+        List<int> page = gids.skip(start).take(pageSize).toList();
+        return FavoritePage(rows: page.map(row).toList(), nextCursor: start + pageSize < gids.length ? '${page.last}' : null, sortOrder: order);
+      }
+
+      /// Stops before the third page
+      Future<void> syncPartly(RecFavoriteSync sync) async {
+        RecCancelToken token = RecCancelToken();
+        int count = 0;
+        onRequest = (_) => ++count == 2 ? token.cancel() : null;
+        await expectLater(sync.sync(forceFull: true, cancelToken: token), throwsStop(RecStopReason.cancelled));
+        onRequest = (_) {};
+        requests.clear();
+      }
+
+      setUp(() {
+        order = FavoriteSortOrder.favoritedTime;
+        byFavoritedTime = [50, 90, 20, 80, 40, 10, 70, 30, 60, 100];
+        sync = RecFavoriteSync(dao: dao, gate: clock.gate(dao), fetchPage: fetchInOrder);
+      });
+
+      test('a resumed walk starts again and loses nothing', () async {
+        await sync.sync();
+        await syncPartly(sync);
+        order = FavoriteSortOrder.publishedTime;
+        expect(await sync.sync(), (isFull: true, completed: true, added: 0, removed: 0));
+        expect(requests, ['10', null, '80', '50', '20']);
+        expect(await stored(), [100, 90, 80, 70, 60, 50, 40, 30, 20, 10]);
+        expect(await dao.getKv(RecKvKeys.favFullOrder), isNull);
+      });
+
+      test('the first walk as well, and removed favorites are still found', () async {
+        await syncPartly(sync);
+        order = FavoriteSortOrder.publishedTime;
+        byFavoritedTime.remove(90);
+        expect(await sync.sync(), (isFull: true, completed: true, added: 4, removed: 1));
+        expect(await stored(), [100, 80, 70, 60, 50, 40, 30, 20, 10]);
+      });
+
+      test('an order that keeps changing ends the run, a stable one completes the next', () async {
+        onRequest = (_) => order = requests.length.isOdd ? FavoriteSortOrder.favoritedTime : FavoriteSortOrder.publishedTime;
+        await expectLater(sync.sync(), throwsStop(RecStopReason.unexpectedResponse));
+        expect(requests.length, lessThan(6));
+        expect(await dao.getKvInt(RecKvKeys.favFullDoneAt), isNull);
+
+        onRequest = (_) {};
+        expect((await sync.sync()).completed, isTrue);
+        expect(await dao.countFavorites(), 10);
+      });
+
+      test('without a known order an empty page after a cursor is not taken for the end', () async {
+        order = null;
+        await sync.sync();
+        await syncPartly(sync);
+        order = FavoriteSortOrder.publishedTime;
+        sync = RecFavoriteSync(
+          dao: dao,
+          gate: clock.gate(dao),
+          fetchPage: (cursor) async {
+            FavoritePage page = await fetchInOrder(cursor);
+            return FavoritePage(rows: page.rows, nextCursor: page.nextCursor);
+          },
+        );
+        expect(await sync.sync(), (isFull: true, completed: true, added: 0, removed: 0));
+        expect(requests, ['10', null, '80', '50', '20']);
+      });
+    });
+
+    test('a site that always ends with an empty page is walked twice, not forever', () async {
+      Map<String?, FavoritePage> pages = {
+        null: FavoritePage(rows: [row(9), row(8)], nextCursor: '8'),
+        '8': const FavoritePage(rows: []),
+      };
+      sync = RecFavoriteSync(
+        dao: dao,
+        gate: clock.gate(dao),
+        fetchPage: (cursor) async {
+          requests.add(cursor);
+          return pages[cursor]!;
+        },
+      );
+      await dao.upsertFavorites([const RecFavorite(gid: 7, token: 't', seq: 0)]);
+      expect(await sync.sync(), (isFull: true, completed: true, added: 2, removed: 1));
+      expect(requests, [null, '8', null, '8']);
+      expect(await stored(), [9, 8]);
+      expect(await dao.getKv(RecKvKeys.favFullRepeated), isNull);
     });
 
     test('an account without favorites is done after one page', () async {

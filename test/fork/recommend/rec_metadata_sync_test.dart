@@ -87,14 +87,22 @@ void main() {
     expect(await dao.countTrainableFavorites(), 25);
   });
 
-  test('galleries without data are asked for again after 30 days', () async {
+  test('galleries without data are asked for again after 6 hours, then after 30 days', () async {
     await addFavorites(3);
     dead = {1001};
     expect(await sync.sync(), (completed: true, fetched: 2, unavailable: 1));
 
-    clock.now = clock.now.add(const Duration(days: 29));
+    clock.now = clock.now.add(const Duration(hours: 6));
     await sync.sync();
     expect(requests, hasLength(1));
+
+    clock.now = clock.now.add(const Duration(seconds: 1));
+    expect(await sync.sync(), (completed: true, fetched: 0, unavailable: 1));
+    expect(requests, hasLength(2));
+
+    clock.now = clock.now.add(const Duration(days: 29));
+    await sync.sync();
+    expect(requests, hasLength(2));
 
     clock.now = clock.now.add(const Duration(days: 2));
     dead = {};

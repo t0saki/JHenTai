@@ -103,15 +103,17 @@ class RecDao {
   }
 
   /// Records that gdata has no data of these galleries, so that [listMissingMetadata] doesn't return them before
-  /// [RecConstants.metadataRetrySeconds] have passed. Known metadata is never overwritten.
+  /// [RecConstants.metadataRetrySeconds] have passed, or [RecConstants.metadataFirstRetrySeconds] the first time: their fetched_at is then set
+  /// back accordingly. Known metadata is never overwritten.
   Future<void> markMetadataUnavailable(List<RecGidToken> galleries, {required int now}) {
     return _batch(
       '''
       INSERT INTO rec_gallery (gid, token, title, category, posted, fetched_at) VALUES (?, ?, '', '', 0, ?)
-      ON CONFLICT (gid) DO UPDATE SET category = '', tags = '', fetched_at = excluded.fetched_at
+      ON CONFLICT (gid) DO UPDATE SET category = '', tags = '',
+        fetched_at = CASE WHEN fetched_at = ${RecGallery.provisional} THEN excluded.fetched_at ELSE ? END
       WHERE fetched_at = ${RecGallery.provisional} OR category = ''
       ''',
-      galleries.map((g) => [g.gid, g.token, now]),
+      galleries.map((g) => [g.gid, g.token, now - RecConstants.metadataRetrySeconds + RecConstants.metadataFirstRetrySeconds, now]),
     );
   }
 
@@ -335,8 +337,9 @@ class RecDao {
     ];
   }
 
-  /// Returns the number of deleted candidates
-  Future<int> pruneCandidates({required int firstSeenBefore}) => _deleteCandidates('first_seen < ?', [firstSeenBefore]);
+  /// Dismissed ones stay: they must not come back as new ones, and remain negatives. Returns the number of deleted candidates.
+  Future<int> pruneCandidates({required int firstSeenBefore}) =>
+      _deleteCandidates('first_seen < ? AND state <> ?', [firstSeenBefore, RecCandidateState.dismissed.code]);
 
   /// Returns the number of deleted candidates
   Future<int> deleteCandidatesInState(RecCandidateState state) => _deleteCandidates('state = ?', [state.code]);

@@ -214,6 +214,41 @@ void main() {
       expect(requests, hasLength(4));
     });
 
+    test('waits for the end of a training, once for all callers', () async {
+      await syncInitially();
+      late Future<List<RecRunResult>> refreshes;
+      trainer = (input) async {
+        refreshes = Future.wait([service.refresh(manual: true), service.refresh(), service.startInitialSync()]);
+        return trainModel(input);
+      };
+      expect(await service.retrain(), RecRunResult.completed);
+      expect(await refreshes, List.filled(3, RecRunResult.completed));
+      expect(requests, ['favorites', r'feed language:chinese$']);
+      expect([service.isRunning, trainings.length], [false, 2]);
+    });
+
+    test('that waits is dropped by a cancel, but not by one before it', () async {
+      await syncInitially();
+      late Future<RecRunResult> refresh;
+      trainer = (input) async {
+        refresh = service.refresh(manual: true);
+        service.cancel();
+        return trainModel(input);
+      };
+      expect(await service.retrain(), RecRunResult.cancelled);
+      expect(await refresh, RecRunResult.cancelled);
+      expect([requests, service.isRunning], [isEmpty, false]);
+
+      trainer = (input) async {
+        service.cancel();
+        refresh = service.refresh(manual: true);
+        return trainModel(input);
+      };
+      expect(await service.retrain(), RecRunResult.cancelled);
+      expect(await refresh, RecRunResult.completed);
+      expect(requests, hasLength(2));
+    });
+
     test('never begins the first full sync, only a manual one goes on with it', () async {
       expect(await service.refresh(manual: true), RecRunResult.needsInitialSync);
       expect(requests, isEmpty);
@@ -562,6 +597,17 @@ void main() {
       expect(service.stats.candidates, 5);
     });
 
+    test('dismissing one that was favorited or pruned meanwhile is no failure', () async {
+      await syncInitially();
+      await service.onFavoriteChanged(20005, 'token20005', favIndex: 0);
+      expect(await service.dismiss(20005), isTrue);
+      expect((await dao.getCandidate(20005))!.state, RecCandidateState.favorited);
+
+      await dao.pruneCandidates(firstSeenBefore: clock.seconds + 1);
+      expect(await dao.getCandidate(20003), isNull);
+      expect(await service.dismiss(20003), isTrue);
+    });
+
     test('blocked ones are left out', () async {
       await syncInitially();
       localBlockRuleService = _BlockSomeService()..blocked.addAll([20005, 20004]);
@@ -621,6 +667,20 @@ void main() {
       expect(requests, isEmpty);
 
       await service.refresh(manual: true);
+      expect(requests, ['favorites', 'feed other', 'gdata']);
+      expect(await rankedGids(), hasLength(6));
+    });
+
+    test('a change during a training is followed by a crawl of the new feed', () async {
+      await syncInitially();
+      late Future<RecRunResult> refresh;
+      trainer = (input) async {
+        await change('other');
+        refresh = service.refresh(manual: true);
+        return trainModel(input);
+      };
+      await service.retrain();
+      expect(await refresh, RecRunResult.completed);
       expect(requests, ['favorites', 'feed other', 'gdata']);
       expect(await rankedGids(), hasLength(6));
     });
@@ -694,6 +754,22 @@ void main() {
 
       clock.now = clock.now.add(const Duration(seconds: 101));
       expect(await service.refresh(manual: true), RecRunResult.needsInitialSync);
+    });
+
+    test('a reset while logged out does not cost the next sync of the same account', () async {
+      await syncInitially();
+      member = null;
+      await service.onAccountChanged();
+      await service.resetAll();
+      expect(await kv(RecKvKeys.memberId), isNull);
+
+      member = 1;
+      await service.onAccountChanged();
+      expect(await kv(RecKvKeys.memberId), 1);
+      await syncInitially();
+      service = buildService();
+      await service.reloadState();
+      expect([service.stats.favorites, service.modelMeta?.version], [40, 1]);
     });
 
     test('resetAll waits for the run it cancels', () async {

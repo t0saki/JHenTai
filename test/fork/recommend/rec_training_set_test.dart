@@ -40,6 +40,21 @@ void main() {
       expect(samples.map((s) => (s.item.gid, s.label, s.weight)), [(1, 1, 1.0), (2, 1, 1.0), (11, 0, 3.0), (10, 0, 1.0), (12, 0, 1.0)]);
     });
 
+    test('favorites are weighted by their own time or rank', () {
+      TrainingInput input = TrainingInput(
+        favorites: [
+          TrainingFavorite(item: buildItem(1), favedAt: now - 365 * RecConstants.secondsPerDay, rank: 0),
+          TrainingFavorite(item: buildItem(2), favedAt: null, rank: 3),
+        ],
+        favoriteGids: const [1, 2, 3, 4],
+        observedNegatives: const [],
+        dismissed: const [],
+        backgroundGz: Uint8List(0),
+        now: now,
+      );
+      expect(assembleSamples(input, []).map((s) => s.weight), [closeTo(0.7, 1e-12), closeTo(0.55, 1e-12)]);
+    });
+
     test('favorites and other versions of them are never negatives', () {
       List<TrainingSample> samples = assembleSamples(
         buildInput(
@@ -73,6 +88,13 @@ void main() {
       List<TrainingSample> samples = assembleSamples(buildInput(favorites: items([1]), observed: items([10, 11, 12, 13])), items([20]));
       expect(negativesOf(samples).keys, [10, 11, 12, 13]);
     });
+  });
+
+  test('the hyper-parameters are the ones of the offline tuning', () {
+    expect(
+      [RecConstants.epochs, RecConstants.eta, RecConstants.l2, RecConstants.seed, RecConstants.minDf, RecConstants.negRatio],
+      [3, 0.1, 1e-4, 20261228, 2, 3],
+    );
   });
 
   test('takeEvenly fills the limit at an even stride', () {

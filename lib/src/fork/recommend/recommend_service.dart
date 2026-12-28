@@ -143,6 +143,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   RecModel? _model;
 
   Future<RecRunResult>? _running;
+
+  /// False for a run without requests, a refresh can't join it
+  bool _isRunRefresh = false;
   RecCancelToken? _cancelToken;
 
   /// The account the current run works for
@@ -158,6 +161,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   /// Counts edits of the feed
   int _feedGeneration = 0;
+
+  /// Counts calls of [cancel]
+  int _cancelCount = 0;
 
   RecommendService({
     RecDao? dao,
@@ -234,17 +240,28 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   // ---------------------------------------------------------------- runs
 
-  /// Brings everything up to date: favorites, feed, metadata, model, scores. Joins a run that is already under way. Never throws.
+  /// Brings everything up to date: favorites, feed, metadata, model, scores. Joins a refresh that is already under way and waits for
+  /// the end of any other run. Never throws.
   ///
   /// It doesn't begin the first full favorites sync. Only with [manual] it goes on with an interrupted one.
   @override
   Future<RecRunResult> refresh({bool manual = false}) {
-    return _running ?? _start((run) => _refresh(run, mayBeginInitialSync: false, mayContinueInitialSync: manual));
+    return _refreshToJoin(() => refresh(manual: manual)) ??
+        _start((run) => _refresh(run, mayBeginInitialSync: false, mayContinueInitialSync: manual));
   }
 
   /// The explicit first run, ~30 minutes for 19,000 favorites. Can be interrupted at any time, calling it again goes on.
   Future<RecRunResult> startInitialSync() {
-    return _running ?? _start((run) => _refresh(run, mayBeginInitialSync: true, mayContinueInitialSync: true));
+    return _refreshToJoin(startInitialSync) ?? _start((run) => _refresh(run, mayBeginInitialSync: true, mayContinueInitialSync: true));
+  }
+
+  /// Null if nothing is running. Several calls of [again] end up in one run: the first one starts it, the others join.
+  Future<RecRunResult>? _refreshToJoin(Future<RecRunResult> Function() again) {
+    if (_running == null || _isRunRefresh) {
+      return _running;
+    }
+    int cancelCount = _cancelCount;
+    return _running!.then((_) async => cancelCount == _cancelCount ? await again() : RecRunResult.cancelled);
   }
 
   /// A refresh that looks at all favorites again, to find those removed elsewhere
@@ -260,7 +277,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     if (isRunning) {
       return RecRunResult.busy;
     }
-    return _start((run) async {
+    return _start(isRefresh: false, (run) async {
       if (!await _trainModel(run, force: true)) {
         return RecRunResult.notEnoughFavorites;
       }
@@ -269,8 +286,11 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     });
   }
 
-  /// Ends the current run before its next request or step. What it stored stays valid.
-  void cancel() => _cancelToken?.cancel();
+  /// Ends the current run before its next request or step, and drops a refresh that waits for its end. What it stored stays valid.
+  void cancel() {
+    _cancelCount++;
+    _cancelToken?.cancel();
+  }
 
   /// Deletes everything but a running cooldown. The next sync is a first one again.
   Future<void> resetAll() async {
@@ -343,9 +363,10 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     return trainedAt == null ? expired : math.min(expired, trainedAt - RecConstants.observedNegativeAgeSeconds);
   }
 
-  Future<RecRunResult> _start(Future<RecRunResult> Function(_Run run) body) {
+  Future<RecRunResult> _start(Future<RecRunResult> Function(_Run run) body, {bool isRefresh = true}) {
     RecCancelToken token = RecCancelToken();
     _cancelToken = token;
+    _isRunRefresh = isRefresh;
     _lastError = null;
     _lastErrorReason = null;
 
@@ -682,16 +703,17 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   // ---------------------------------------------------------------- user actions, never throw
 
-  /// "Not interested": the gallery doesn't show up again and counts as a strong negative. Returns whether that was stored.
+  /// "Not interested": the gallery doesn't show up again and counts as a strong negative. Returns false only if
+  /// that could not be stored: a gallery that was favorited or pruned after the list was built needs nothing more to disappear.
   Future<bool> dismiss(int gid) async {
     return await _quietly('dismiss $gid', () async {
-          bool changed = await _dao.setCandidateState(
+          await _dao.setCandidateState(
             gid,
             RecCandidateState.dismissed,
             onlyFrom: {RecCandidateState.fresh, RecCandidateState.opened},
           );
           await _readStats();
-          return changed;
+          return true;
         }) ??
         false;
   }
@@ -804,6 +826,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         await _dao.setKvInt(RecKvKeys.memberId, member);
       }
     });
+
+    /// If nobody is logged in, the data belongs to no account: the next login has to store its own
+    _preparedMember = member;
     _dataEpoch++;
     _model = null;
     _modelMeta = null;
