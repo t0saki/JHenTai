@@ -1,4 +1,4 @@
-> **This is a personal fork of [jiangtian616/JHenTai](https://github.com/jiangtian616/JHenTai).** It adds client-side filtering for the Popular and Ranklist pages, clearer H@H download results, and a personal recommender that is trained on the device from your own favorites. Android arm64 builds are on the [Releases](https://github.com/t0saki/JHenTai/releases) page and install next to the official app. The rest of this section is in Chinese; the upstream README follows below it.
+> **This is a personal fork of [jiangtian616/JHenTai](https://github.com/jiangtian616/JHenTai).** It adds client-side filtering for the Popular and Ranklist pages, clearer H@H download results, and a personal recommender that is trained on the device from your own favorites. Android arm64 builds and unsigned iOS builds are on the [Releases](https://github.com/t0saki/JHenTai/releases) page; both install next to the official app. The rest of this section is in Chinese; the upstream README follows below it.
 
 # JHenTai Fork
 
@@ -12,9 +12,12 @@
 
 ## 安装
 
-- 到 [Releases](https://github.com/t0saki/JHenTai/releases) 下载 `JHenTai-fork-*-arm64-v8a.apk`，目前只出 Android arm64 的包。
-- 包名是 `top.jtmonster.jhentai.fork`，桌面上显示为 "JHenTai Fork"，可以和官方版同时安装，数据互相独立。
+- 到 [Releases](https://github.com/t0saki/JHenTai/releases) 下载：
+  - **Android**：`JHenTai-fork-*-arm64-v8a.apk`，只出 arm64 的包。
+  - **iOS**：`JHenTai-fork-*-unsigned.ipa`，要求 iOS 15.1 或更高。这个包没有签名，不能直接安装，要用 AltStore、SideStore、Sideloadly 或自己的开发者账号签名后安装。
+- 包名（iOS 上是 Bundle ID）是 `top.jtmonster.jhentai.fork`，桌面上显示为 "JHenTai Fork"，可以和官方版同时安装，数据互相独立。
 - 从官方版迁移：在官方版里导出数据，到 Fork 版导入，然后重新登录。导出只包含阅读进度、快速搜索、屏蔽规则、搜索历史和浏览历史，应用设置和已下载的图库不会带过来。
+- 在两台设备之间搬推荐数据：见下面的"导出与导入"。
 
 ## 使用
 
@@ -30,8 +33,9 @@
 5. 设置 → 推荐：
    - 启动时自动刷新、候选保留天数（21 / 30 / 60）、每次刷新抓取页数上限（4 / 8 / 16）；
    - 封面参与排序（默认开）、每次刷新分析封面数上限（150 / 300 / 600）、封面分析的进度和上次错误；
-   - 封面模型列表（下载、导入、切换、删除）、推理后端（CPU / XNNPACK / NNAPI）、线程数（2 / 4）、测试封面模型、比较推理后端；
+   - 封面模型列表（下载、导入、切换、删除）、推理后端（CPU、XNNPACK，Android 上另有 NNAPI，iOS 上另有 Core ML）、线程数（2 / 4）、测试封面模型、比较推理后端；
    - "我的口味"：模型里权重最高和最低的特征；
+   - 导出推荐数据、导入推荐数据；
    - 立即刷新、重新训练模型、重新全量同步收藏、清空推荐数据。
 
 收藏、候选、模型、封面向量和 H@H 下载记录存在设备本地的一个独立数据库文件里，筛选条件和几项设置存在 App 自己的配置里。推荐功能对站点只发读取类请求：收藏列表、搜索结果页、元数据接口和封面缩略图，不会修改收藏或任何账号设置。只有在你点了下载某个封面模型时，才会访问 Hugging Face 或 GitHub，这些请求不带站点的 cookie。
@@ -58,12 +62,24 @@
 
 #### 推理后端
 
-默认用 CPU。另有两个可选，结果相同，只影响速度，快不快要看设备：
+默认用 CPU。其余几个结果相同，只影响速度，快不快要看设备。能选哪些取决于平台：
 
 - **XNNPACK**：另一套针对手机 CPU 优化的实现。
-- **NNAPI**：交给 Android 的硬件加速接口（GPU / NPU / DSP，取决于厂商驱动）。Android 15 起这个接口已被标记为过时。
+- **NNAPI**（Android）：交给 Android 的硬件加速接口（GPU / NPU / DSP，取决于厂商驱动）。Android 15 起这个接口已被标记为过时。
+- **Core ML**、**Core ML (NN)**（iOS）：交给 Core ML（GPU / 神经网络引擎）。两项的区别是模型被转换成哪种格式：前一项是较新的 ML Program，后一项是较旧的 NeuralNetwork，哪个快因模型和设备而异。
 
-"比较推理后端"会用当前模型把三个后端各跑一遍，列出是否可用、相似度和每张封面的耗时，照着挑就行。选 CPU 以外的后端时先自检，结果不对就不切换；每次分析封面前还会再核对一次，不对就改回 CPU 并在设置页提示。如果 App 在使用某个后端时异常退出，下次也会自动改回 CPU。线程数可选 2 或 4。
+"比较推理后端"会用当前模型把本平台的各个后端跑一遍，列出是否可用、相似度和每张封面的耗时，照着挑就行。选 CPU 以外的后端时先自检，结果不对就不切换；每次分析封面前还会再核对一次，不对就改回 CPU 并在设置页提示。如果 App 在使用某个后端时异常退出，下次也会自动改回 CPU。线程数可选 2 或 4。
+
+#### 导出与导入
+
+设置 → 推荐 → "导出推荐数据"把推荐的全部状态打成一个 zip 文件，用来备份，或者搬到另一台设备上（Android 和 iOS 之间通用）。
+
+- **里面有什么**：推荐数据库的一份完整快照（收藏、候选、训练出的权重、封面向量和打分）、推荐设置、推荐页的筛选条件。勾选"包含模型文件"时再加上下载或导入的封面模型，默认不带；内置模型从不导出。文件里有你的收藏列表，注意保管。
+- **怎么拿到文件**：生成后可以"保存到…"或"分享"。手机上超过 64 MB 的文件（一般是带了模型的）只能分享。
+- **导入**：选中文件后先整体检查，全部通过才询问是否替换。检查的内容有：压缩包的结构和大小、数据库的结构和内容、模型文件的 SHA-256 和自检、数据是否属于当前登录的账号。确认后，本机的推荐数据、推荐设置和筛选条件换成文件里的；推理后端和线程数保持本机的。检查没通过或中途失败，本机的数据都不变。
+- **封面向量和模型**：向量是哪个模型算的，就要有那个模型才用得上。文件里没带、本机也没装时，确认框会提示：导入后改用别的模型，这些向量会逐步重算。想保住它们，先在本机装好那个模型，或者导出时带上模型文件。
+
+不导出也能在新设备上重建：重新同步收藏、重新训练即可，只是封面向量要重算，需要令牌的模型要重新下载或导入。
 
 ### 热门 / 排行筛选
 
@@ -195,11 +211,18 @@ flowchart TB
   - `animetimm_mnv4s_384`、`animetimm_mnv3l_384`：[animetimm/mobilenetv4_conv_small.dbv4-full](https://huggingface.co/animetimm/mobilenetv4_conv_small.dbv4-full) 和 [animetimm/mobilenetv3_large_100.dbv4-full](https://huggingface.co/animetimm/mobilenetv3_large_100.dbv4-full)，Danbooru 标签模型，取它们的 `embedding` 输出。GPL-3.0，需要同意条款，仓库、Release 和安装包里都没有这两个文件。
   - `wd_vit_v3_224`：[SmilingWolf/wd-vit-tagger-v3](https://huggingface.co/SmilingWolf/wd-vit-tagger-v3)（Apache-2.0）去掉标签分类层、输入改为 224、权重量化到 8 位后的版本，放在本仓库的 `fork-assets-1` Release 里。
 - **换模型**：向量和打分头都记着模型的名字，只用当前模型的那些；别的模型留下的向量被忽略，轮到那本图库重算时被覆盖。
-- **推理后端**：XNNPACK 和 NNAPI 只接手尺寸固定的节点，所以用它们时会把模型的输入尺寸固定下来，其余节点仍由 CPU 执行。不同后端的结果只差在舍入上，算出的向量通用，换后端不用重算。
+- **推理后端**：用 CPU 以外的后端时会把模型的输入尺寸固定下来（XNNPACK 和 NNAPI 只接手尺寸固定的节点，Core ML 不固定会更慢），它们接不了的节点仍由 CPU 执行。不同后端的结果只差在舍入上，算出的向量通用，换后端不用重算。
 - **下载**：一个独立的 `HttpClient`，只沿用 App 的代理设置，不经过站点请求用的 cookie、请求头和拦截器。跳转由代码自己逐个跟随：令牌只加在发往 `https://huggingface.co` 的请求上，从 https 跳到 http 时直接报错。
 - **打分头**：正样本是最近至多 800 本有向量的收藏，负样本是至多 2400 本有向量的非收藏（收藏的其它版本除外）。各维标准化后做岭回归，闭式解，用 Cholesky 分解求，λ = 3 × 样本数，在独立的 Isolate 里训练。至少要有 100 本收藏和 200 本非收藏的向量才训练；样本数增长一成或距上次训练超过 7 天后重训。
 - **合并**：在推荐页读取排序时进行，`分数 = 标签分数 + 0.5 × σ标签 × (封面分数 − μ封面) / σ封面`，均值和标准差在当前候选上计算。没有封面分数的候选分数不变；有封面分数的候选不足 30 本时不合并。"为什么推荐"里会多一行，写明封面贡献了多少。
 - **出错时**：封面这一路的错误只记在设置页的"上次错误"里，标签排序照常。推理库让 App 异常退出时：用的是 CPU 以外的后端（加载、每次推理和释放都有记录），下次就改回 CPU；用的是 CPU（只记录加载和首次推理），连续 3 次后封面分析自动暂停。两种情况设置页都有提示，自检通过或换模型后恢复。
+- **iOS 的后台**：App 退到后台时，封面分析做完手头这张就停，剩下的留给下一次刷新；"正在使用推理库"的记录也先撤掉，回到前台时如果还在用再写回去。系统会挂起并随时结束后台的 App，这不该被当成推理库出错。同理，测试 CPU 以外的后端时如果 App 中途进过后台，失败或超时不作数：不改后端，下次再试。
+- **导出与导入**：导出用 `VACUUM INTO` 取数据库的快照。导入把文件当作不可信的输入，分几步：
+  - zip 由一段只读的解析代码处理：限定每一项的大小、核对 CRC，从不用包里的名字拼路径。
+  - 文件里的数据库先核对结构（只允许本版本自己建的表和索引，不许有触发器、视图、表达式），再查上限（每张表的行数、单个值的大小、特征的数量和总大小，都不把值读进内存），然后做 `integrity_check`。
+  - 通过后把各表的行拷进一个由 App 自己建表的暂存库，原文件随即删除。之后的检查都在暂存库上做：用 App 自己的解析代码把之后会读到的每个值读一遍，核对账号。这样检查看到的和最后写入的是同一份数据，不受文件里的排序规则或索引影响。
+  - 确认后把暂存库 `ATTACH` 到正在用的数据库上，在一个事务里逐表替换，失败就整体回滚。设置和筛选条件存在另一个数据库里，进不了同一个事务，所以事务里只记下"待应用"的内容，提交后再写入并删掉这条记录；如果 App 在两步之间被结束，下次启动时补做。
+  - 只跟设备有关的几项记录（限流冷却、异常退出记录、后端的问题提示）不导入，也不被覆盖。
 
 ### 对站点的请求
 
@@ -223,31 +246,39 @@ flowchart TB
 
 ## 代码结构
 
-fork 的代码集中在 `lib/src/fork/`，对上游文件只做挂钩和小修正（二十多个文件、三百多行），方便跟进上游更新。
+fork 的代码集中在 `lib/src/fork/`，对上游文件只做挂钩、小修正和构建配置（三十多个文件、四百多行），方便跟进上游更新。
 
 | 路径 | 内容 |
 |---|---|
 | `lib/src/fork/recommend/` | 推荐：数据库、特征、训练、打分、同步服务、编排服务 |
 | `lib/src/fork/recommend/cover/` | 封面分支：图像模型、封面向量、打分头、分数合并 |
+| `lib/src/fork/recommend/transfer/` | 推荐数据的导出与导入 |
 | `lib/src/fork/recommend/page/` | 推荐页、设置页、对话框 |
 | `lib/src/fork/filter/` | 热门 / 排行的本地筛选与标签补全 |
 | `lib/src/fork/l18n/` | fork 新增的文案（英文、简体中文） |
 | `assets/fork/` | 背景样本；封面模型的自检文件和来源说明 |
 | `test/fork/` | 以上各部分的测试 |
-| `.github/workflows/fork_android.yml` | 手动触发的 arm64 构建与发布 |
+| `ios/fork/` | iOS 上 ONNX Runtime 的来源，见其中的 README |
+| `.github/workflows/fork_android.yml` | 手动触发的构建与发布：Android arm64 和未签名的 iOS 包 |
 
 ## 自己构建
 
 1. Fork 本仓库，把默认分支设为 `fork`，在仓库设置里启用 Actions。
 2. 生成一个签名密钥库（别名 `upload`，库密码与密钥密码相同），添加两个仓库 secret：`FORK_KEYSTORE_BASE64`（密钥库文件的 base64）和 `FORK_KEYSTORE_PASSWORD`。
 3. 内置的封面模型不在仓库里，构建时从本仓库名为 `fork-assets-1` 的 Release 下载并校验 SHA-256。在自己的 fork 里需要先建一个同名 Release，把同一个文件传上去（文件来源见 `assets/fork/cover/README.md`），否则构建会停在下载这一步。
-4. 在 Actions 里手动运行 "Fork Android arm64"。它会先跑测试，再构建、校验签名和包名，默认还会创建 Release（运行时可以取消勾选）。
+4. 在 Actions 里手动运行 "Fork build"。它先跑测试，再分别构建两个平台，默认还会创建 Release；两个平台和 Release 都可以在运行时取消勾选。
+   - Android：校验签名、包名，以及包里有内置模型和推理库。
+   - iOS：不签名。校验 Bundle ID、最低系统版本、包里有且只有内置模型、主程序导出了推理库的入口。
+   - 要求的平台只要有一个没成功（失败、超时、排不上机器），就不创建 Release。
+   - iOS 默认用 `macos-26-intel` 运行器。在本仓库里，Apple 芯片的运行器（`macos-26`、`macos-15`）和上游用的 `xcode-27` 多次排不上：15 分钟分不到机器，任务就被自动取消。运行器可以在运行时改选。
 
-本地跑测试：`flutter test`。
+本地跑测试：`flutter test`。本地构建 iOS 之前先运行 `ios/fork/fetch_onnxruntime.sh`：ONNX Runtime 的 CocoaPods 包已经下载不到，改为从 NuGet 上的官方包里取，原因和做法见 `ios/fork/README.md`。
 
 ## 已知限制
 
-- 只在 Android 平板上实际使用过，其它平台没有验证。
+- 只在 Android 平板上实际使用过。iOS 的包只确认了能编译、包里的内容齐全，没有在任何 iOS 设备上运行过；桌面平台没有验证。
+- iOS：Core ML 的两个后端一次也没有运行过，是否可用、是否更快，以设备上"比较推理后端"的结果为准。App 退到后台后很快被系统挂起，同步、刷新和模型下载只在前台进行；挂起时没做完的网络请求会失败，回到前台再试即可。
+- 导出与导入只用生成的测试数据验证过，没有拿真实设备上的数据走过一遍。导入的检查偏严，如果自己导出的文件被判为损坏，日志里会写明是哪一项没通过。
 - 在站点上或别的客户端里取消的收藏，要到下一次全量同步才会被发现：在设置里点"重新全量同步收藏"，或者新增收藏多到增量同步接不上时自动触发。
 - 列表页解析沿用上游的解析器，fork 只补充了收藏时间和收藏夹标记的提取。这部分只在 Minimal+ 显示模式的真实页面上核对过，其它显示模式没有专门验证。
 - 推荐只从订阅流和已知画师 / 社团的作品里挑，不会去抓搜索条件之外的图库。改了搜索条件后，之前点开过的旧候选会保留到过期。
@@ -255,7 +286,7 @@ fork 的代码集中在 `lib/src/fork/`，对上游文件只做挂钩和小修�
 - 封面分支的推理只在开发机的 CPU 上核对过（四个模型与离线参考结果的余弦都是 1.0）。在 Android 设备上的速度和内存占用因机型而异，可以用设置里的"测试封面模型"实测。
 - XNNPACK 和 NNAPI 在开发时一次也没有真正跑过（开发机的推理库不带这两个后端），只确认了安装包里的推理库带着它们。是否可用、是否更快，以"比较推理后端"在设备上的结果为准。
 - 用令牌下载模型没有对着真实的受限文件走通过，只在本地模拟的服务器上测过，包括跳转时不带令牌这一点。
-- 用 XNNPACK 或 NNAPI 时，如果恰好在推理某张封面的瞬间关掉 App，会被当成一次异常退出而改回 CPU，重新选一次即可。
+- Android 上用 CPU 以外的后端时，如果恰好在分析封面的过程中划掉 App，会被当成一次异常退出而改回 CPU，重新选一次即可。
 
 ---
 
