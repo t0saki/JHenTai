@@ -1,7 +1,9 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_download.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_head.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_model_store.dart';
@@ -55,7 +57,7 @@ void main() {
   tearDown(() => recommendSetting = originalSetting);
 
   Future<void> pumpPage(WidgetTester tester, {double width = 1000}) async {
-    tester.view.physicalSize = Size(width, 1600);
+    tester.view.physicalSize = Size(width, 2800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await pumpRecommendUi(tester, const SettingRecommendPage());
@@ -100,7 +102,7 @@ void main() {
     await settle(tester);
     expect(recommendSetting.autoRefresh.value, isFalse);
 
-    expect(find.byType(DropdownButton<int>), findsNWidgets(3));
+    expect(find.byType(DropdownButton<int>), findsNWidgets(4));
     await tap(tester, '30 天');
     await tap(tester, '60 天');
     expect(recommendSetting.retentionDays.value, 60);
@@ -153,8 +155,6 @@ void main() {
   });
 
   group('covers', () {
-    const String page = 'huggingface.co/animetimm/mobilenetv4_conv_small.dbv4-full';
-
     void setCovers(RecCoverStats covers) => service.stats = RecStats(favorites: 19000, candidates: 812, covers: covers);
 
     testWidgets('switch and budget are saved', (tester) async {
@@ -173,10 +173,9 @@ void main() {
       await pumpPage(tester);
       expect(find.textContaining('模型 anime_ages_mnv3_384（内置）\n最新收藏 80 / 600，候选 150 / 812\n尚未参与排序', findRichText: true), findsOneWidget);
       expect(find.textContaining('上次错误', findRichText: true), findsNothing);
-      expect(find.text('使用内置模型'), findsNothing);
 
       setCovers(const RecCoverStats(
-        model: importableCoverModel,
+        model: mobileNetV4CoverModel,
         head: RecCoverHeadMeta(
           version: 1, model: 'x', trainedAt: 1798400000, nPos: 600, nNeg: 1500, embeddedPositives: 600, embeddedNegatives: 1500, durationMs: 1, //
         ),
@@ -185,7 +184,7 @@ void main() {
       service.update([RecommendService.statsId]);
       await tester.pump();
       expect(
-        find.textContaining('模型 animetimm_mnv4s_384（已导入）\n最新收藏 0 / 600，候选 0 / 812\n训练于 ${formatRecTime(1798400000)}，正样本 600 / 负样本 1,500\n上次错误: out of memory',
+        find.textContaining('模型 animetimm_mnv4s_384\n最新收藏 0 / 600，候选 0 / 812\n训练于 ${formatRecTime(1798400000)}，正样本 600 / 负样本 1,500\n上次错误: out of memory',
             findRichText: true),
         findsOneWidget,
       );
@@ -204,7 +203,7 @@ void main() {
       expect(find.textContaining('上次错误: 此版本未包含封面模型', findRichText: true), findsOneWidget);
       service.coverModelResult = const RecCoverModelMissingException('assets/a.onnx');
       await tap(tester, '测试封面模型');
-      expect(find.textContaining(': 此版本未包含封面模型'), findsNWidgets(2));
+      expect(find.text('此版本未包含封面模型'), findsOneWidget);
     });
 
     testWidgets('self-test', (tester) async {
@@ -216,45 +215,181 @@ void main() {
       expect(find.textContaining('libonnxruntime.so not found'), findsOneWidget);
     });
 
-    testWidgets('import', (tester) async {
-      await pumpPage(tester);
-      expect(find.text('可选，更准也更快的模型。登录 Hugging Face，在 $page 页面同意条款后下载 model.onnx'), findsOneWidget);
+    group('models', () {
+      Future<void> pumpModels(WidgetTester tester) async {
+        await pumpPage(tester);
+        await tap(tester, '封面模型');
+      }
 
-      FilePicker.platform = _FakeFilePicker(null, service.calls);
-      await tap(tester, '导入模型文件');
-      expect(service.calls, ['clearTemporaryFiles']);
+      testWidgets('each one with its size, text, state and actions', (tester) async {
+        service.coverModelStates = [
+          RecCoverModelState.installed, RecCoverModelState.inUse, RecCoverModelState.installed, RecCoverModelState.notInstalled, //
+        ];
+        await pumpModels(tester);
+        for (String text in [
+          'anime_ages_mnv3_384 · 16.8 MB', 'animetimm_mnv4s_384 · 74.1 MB', 'animetimm_mnv3l_384 · 81.0 MB', 'wd_vit_v3_224 · 89.0 MB', //
+          '默认。小而快', '内置', '使用中', '已安装', '未安装', '下载', '导入文件', '打开网页', //
+        ]) {
+          expect(find.text(text), findsOneWidget, reason: text);
+        }
+        expect(find.text('使用'), findsNWidgets(2));
+        expect(find.text('删除'), findsNWidgets(2));
 
-      service.calls.clear();
-      FilePicker.platform = _FakeFilePicker('/cache/model.onnx', service.calls);
-      service.coverModelResult = const RecCoverImportException.unknownFile();
-      await tap(tester, '导入模型文件');
-      expect(find.text('不是支持的模型文件，需要的是 $page 页面上的 model.onnx'), findsOneWidget);
-      expect(service.calls, ['importCoverModel(/cache/model.onnx)', 'clearTemporaryFiles']);
+        await tester.tap(find.text('使用').first);
+        await settle(tester);
+        await tester.tap(find.text('删除').first);
+        await settle(tester);
+        await tap(tester, '确定');
+        expect(service.calls, ['useCoverModel(anime_ages_mnv3_384)', 'deleteCoverModel(animetimm_mnv4s_384)']);
+      });
 
-      service.coverModelResult = const RecCoverImportException.selfTestFailed(0.5);
-      await tap(tester, '导入模型文件');
-      expect(find.textContaining('相似度 0.5000'), findsOneWidget);
+      testWidgets('fits on a phone', (tester) async {
+        await pumpPage(tester, width: 360);
+        await tap(tester, '封面模型');
+        expect(tester.takeException(), isNull);
+      });
 
-      service.coverModelResult = (cosine: 1.0, medianMs: 1);
-      await tap(tester, '导入模型文件');
-      expect(find.textContaining('可选，更准也更快的模型'), findsOneWidget);
+      testWidgets('a gated model is downloaded with a token, which is asked for every time', (tester) async {
+        await pumpModels(tester);
+        await tester.tap(find.text('下载').first);
+        await settle(tester);
+        expect(find.textContaining('只读令牌即可'), findsOneWidget);
+        expect(find.text('https://huggingface.co/animetimm/mobilenetv4_conv_small.dbv4-full'), findsOneWidget);
+        await tap(tester, '取消');
+        expect(service.calls, isEmpty);
+
+        await tester.tap(find.text('下载').first);
+        await settle(tester);
+        expect(tester.widget<TextField>(find.byType(TextField)).obscureText, isTrue);
+        await tester.enterText(find.byType(TextField), ' hf_secret ');
+        service.coverError = const RecCoverDownloadException(RecCoverDownloadError.forbidden, 'HTTP 403');
+        await tap(tester, '下载');
+        expect(service.calls, ['downloadCoverModel(animetimm_mnv4s_384, hf_secret)']);
+        expect(find.textContaining('403：没有该模型的访问权限'), findsOneWidget);
+        expect(find.textContaining('hf_secret'), findsNothing);
+      });
+
+      testWidgets('another one without', (tester) async {
+        await pumpModels(tester);
+        await tap(tester, '下载');
+        expect(service.calls, ['downloadCoverModel(wd_vit_v3_224, null)']);
+      });
+
+      testWidgets('progress and cancel', (tester) async {
+        await pumpModels(tester);
+        service.coverDownload = (model: wdVitCoverModel, step: RecCoverDownloadStep.downloading, progress: (done: 44500000, total: 88983052));
+        service.update([RecommendService.coverModelsId]);
+        await tester.pump();
+        expect(find.text('44.5 MB / 89.0 MB'), findsOneWidget);
+        await tap(tester, '取消');
+        expect(service.calls, ['cancelCoverDownload']);
+
+        /// One at a time
+        await tester.tap(find.text('下载').first);
+        await settle(tester);
+        expect(find.byType(TextField), findsNothing);
+
+        service.coverDownload = (model: wdVitCoverModel, step: RecCoverDownloadStep.waiting, progress: null);
+        service.update([RecommendService.coverModelsId]);
+        await tester.pump();
+        expect([find.text('等待本次刷新结束后检查'), find.text('取消')], everyElement(findsOneWidget));
+
+        /// Too late to cancel
+        service.coverDownload = (model: wdVitCoverModel, step: RecCoverDownloadStep.checking, progress: null);
+        service.update([RecommendService.coverModelsId]);
+        await tester.pump();
+        expect(find.text('正在检查文件'), findsOneWidget);
+        expect(find.text('取消'), findsNothing);
+      });
+
+      testWidgets('import', (tester) async {
+        await pumpModels(tester);
+        FilePicker.platform = _FakeFilePicker(null, service.calls);
+        await tap(tester, '导入文件');
+        expect(service.calls, ['clearTemporaryFiles']);
+
+        service.calls.clear();
+        FilePicker.platform = _FakeFilePicker('/cache/model.onnx', service.calls);
+        service.coverError = const RecCoverInstallException(RecCoverInstallError.unknownFile);
+        await tap(tester, '导入文件');
+        expect(find.textContaining('不是支持的模型文件'), findsOneWidget);
+        expect(service.calls, ['importCoverModel(/cache/model.onnx)', 'clearTemporaryFiles']);
+
+        service.coverError = const RecCoverInstallException.selfTestFailed(0.5);
+        await tap(tester, '导入文件');
+        expect(find.textContaining('相似度 0.5000'), findsOneWidget);
+        service.coverError = null;
+        await tap(tester, '导入文件');
+        expect(find.textContaining('相似度 0.5000'), findsNothing);
+      });
     });
 
-    testWidgets('back to the built-in model', (tester) async {
-      setCovers(const RecCoverStats(model: importableCoverModel));
-      await pumpPage(tester);
-      await tap(tester, '使用内置模型');
-      expect(service.calls, ['useBuiltInCoverModel']);
+    group('backend', () {
+      Future<void> select(WidgetTester tester, String label) async {
+        await tester.tap(find.byType(DropdownButton<RecCoverBackend>));
+        await settle(tester);
+        await tap(tester, label);
+      }
+
+      testWidgets('is only kept if it works, threads are saved', (tester) async {
+        await pumpPage(tester);
+        service.coverError = const RecCoverInstallException.selfTestFailed(0.5);
+        await select(tester, 'NNAPI');
+        expect(find.text('未启用 NNAPI。在本机上的结果不正确（相似度 0.5000）'), findsOneWidget);
+        expect(recommendSetting.coverBackend.value, RecCoverBackend.cpu);
+        service.coverError = const RecCoverBackendUnavailableException(RecCoverBackend.xnnpack, 'x');
+        await select(tester, 'XNNPACK');
+        expect(find.text('未启用 XNNPACK。XNNPACK 在本机上不可用'), findsOneWidget);
+
+        service.coverError = null;
+        await select(tester, 'XNNPACK');
+        expect(find.textContaining('未启用'), findsNothing);
+        expect(recommendSetting.coverBackend.value, RecCoverBackend.xnnpack);
+        expect(service.calls, ['selectCoverBackend(nnapi)', 'selectCoverBackend(xnnpack)', 'selectCoverBackend(xnnpack)']);
+
+        await tap(tester, '2');
+        await tap(tester, '4');
+        expect(recommendSetting.coverThreads.value, 4);
+      });
+
+      testWidgets('comparison', (tester) async {
+        service.comparison = [
+          (backend: RecCoverBackend.cpu, isAvailable: true, result: (cosine: 1.0, medianMs: 200), error: null),
+          (backend: RecCoverBackend.xnnpack, isAvailable: true, result: null, error: 'broken'),
+          (backend: RecCoverBackend.nnapi, isAvailable: false, result: null, error: 'x'),
+        ];
+        await pumpPage(tester);
+        await tap(tester, '比较推理后端');
+        expect(find.text('CPU: 相似度 1.0000（应为 1），每张 200 毫秒\nXNNPACK: 失败: broken\nNNAPI: 不可用'), findsOneWidget);
+      });
+
+      testWidgets('with a problem is named, and whether it was given up', (tester) async {
+        await pumpPage(tester);
+        for ((RecCoverBackendProblem problem, bool isGivenUp, String text) row in [
+          (RecCoverBackendProblem.crashed, true, '应用在使用 NNAPI 时退出，已改回 CPU'),
+          (RecCoverBackendProblem.crashed, false, '应用在测试 NNAPI 时退出'),
+          (RecCoverBackendProblem.failed, true, 'NNAPI 无法使用或结果不正确，已改回 CPU'),
+          (RecCoverBackendProblem.failed, false, '测试 NNAPI 时无法使用或结果不正确'),
+        ]) {
+          setCovers(RecCoverStats(backendProblem: (backend: RecCoverBackend.nnapi, problem: row.$1, isGivenUp: row.$2)));
+          service.update([RecommendService.statsId]);
+          await tester.pump();
+          expect(find.textContaining(row.$3, findRichText: true), findsOneWidget);
+          expect(find.textContaining('已改回', findRichText: true), row.$2 ? findsOneWidget : findsNothing);
+        }
+      });
     });
 
     testWidgets('the model is left alone during a run', (tester) async {
-      setCovers(const RecCoverStats(model: importableCoverModel));
+      service.coverModelStates[1] = RecCoverModelState.installed;
       service.isRunning = true;
       await pumpPage(tester);
-      for (String action in ['测试封面模型', '导入模型文件', '使用内置模型']) {
+      await tap(tester, '封面模型');
+      for (String action in ['测试封面模型', '导入文件', '使用', '删除', '比较推理后端']) {
         await tap(tester, action);
       }
       expect(service.calls, isEmpty);
+      expect(tester.widget<DropdownButton<RecCoverBackend>>(find.byType(DropdownButton<RecCoverBackend>)).onChanged, isNull);
     });
   });
 }

@@ -7,8 +7,10 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_fusion.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
 import 'package:jhentai/src/fork/recommend/rec_background.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_dao.dart';
@@ -105,6 +107,21 @@ typedef RecRankedGallery = ({RecGallery gallery, double score, double display});
 /// [cover] is the part of [score] that comes from the cover, null if the cover doesn't count
 typedef RecExplanation = ({double score, double? cover, List<RecFeatureWeight> positive, List<RecFeatureWeight> negative});
 
+enum RecCoverModelState { notInstalled, installed, inUse }
+
+enum RecCoverDownloadStep {
+  downloading,
+
+  /// For the end of a run
+  waiting,
+
+  /// Can't be cancelled any more
+  checking,
+}
+
+/// [progress] is null after [RecCoverDownloadStep.downloading]
+typedef RecCoverModelDownload = ({RecCoverModelSpec model, RecCoverDownloadStep step, RecSyncProgress? progress});
+
 typedef RecTrainer = Future<TrainingOutput> Function(TrainingInput input);
 
 /// Runs the recommender: decides when to sync, train and score, and answers what the pages ask.
@@ -120,6 +137,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   /// [buildRanking] may return something else now
   static const String rankingId = 'recommendRankingId';
+
+  /// [coverModels], [coverDownload]
+  static const String coverModelsId = 'recommendCoverModelsId';
 
   /// What was built from [buildRanking] before is obsolete: other account, other feed, or everything was deleted
   static const String resetId = 'recommendResetId';
@@ -159,6 +179,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   /// Ends only the covers of the current run
   RecCancelToken? _coverCancelToken;
+
+  RecCoverModelDownload? _coverDownload;
+  RecCancelToken? _coverDownloadToken;
 
   /// The account the current run works for
   int? _runMember;
@@ -238,6 +261,12 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   Future<void> doAfterBeanReady() async {
     /// Other services send their requests right after the start
     Timer(_autoRefreshDelay, autoRefreshIfDue);
+    try {
+      await _coverBranch.noteUnfinishedStart();
+      await _coverBranch.models.deletePartialFiles();
+    } catch (e, s) {
+      log.error('Clean up the covers failed', e, s);
+    }
     await _loadState();
   }
 
@@ -779,6 +808,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     }
     try {
       await _coverBranch.forgetCrashes();
+      await _dao.deleteKv(RecKvKeys.coverBackendProblem);
       await _readStats();
     } catch (e, s) {
       log.error('End the pause of the covers failed', e, s);
@@ -786,26 +816,110 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   }
 
   /// Compares the cover model on this device with the reference. Throws what went wrong. A good result ends a pause after crashes.
-  Future<RecCoverSelfTestResult> testCoverModel() async {
-    RecCoverSelfTestResult result = await _coverBranch.selfTest();
-    await _readStats();
-    return result;
+  Future<RecCoverSelfTestResult> testCoverModel() => _changeCovers(_coverBranch.selfTest);
+
+  /// All models of the covers, the built-in one first
+  List<({RecCoverModelSpec model, RecCoverModelState state})> get coverModels {
+    RecCoverModelSpec active = _coverBranch.models.active;
+    return [
+      for (RecCoverModelSpec model in _coverBranch.models.models)
+        (
+          model: model,
+          state: model.id == active.id
+              ? RecCoverModelState.inUse
+              : _coverBranch.models.isInstalled(model)
+                  ? RecCoverModelState.installed
+                  : RecCoverModelState.notInstalled,
+        ),
+    ];
   }
 
-  /// Ranks with the cover model in the file at [path] from now on. See [RecCoverBranch.importModel] for what it throws.
-  Future<void> importCoverModel(String path) => _switchCoverModel(() => _coverBranch.importModel(File(path)));
+  /// The one under way, there is at most one at a time
+  RecCoverModelDownload? get coverDownload => _coverDownload;
 
-  Future<void> useBuiltInCoverModel() => _switchCoverModel(_coverBranch.useBuiltInModel);
+  /// Installs the cover model in the file at [path] and returns it. See [RecCoverBranch.importModel] for what it throws.
+  Future<RecCoverModelSpec> importCoverModel(String path) => _changeCovers(() => _coverBranch.importModel(File(path)));
 
-  Future<void> _switchCoverModel(Future<void> Function() action) async {
-    await _exclusively(() async {
-      await action();
+  /// Downloads and installs a cover model. [cancelCoverDownload] ends that as long as the file isn't checked. [token] is that of Hugging Face,
+  /// for this download only. Throws what [RecCoverBranch.downloadModel] and [RecCoverBranch.installDownload] do.
+  ///
+  /// Not async: the token would be kept until the end, which may be that of a long run.
+  Future<void> downloadCoverModel(RecCoverModelSpec model, {String? token}) {
+    if (_coverDownload != null) {
+      return Future.error(StateError('Another download is under way'));
+    }
+    RecCancelToken cancelToken = _coverDownloadToken = RecCancelToken();
+    _setCoverDownload((model: model, step: RecCoverDownloadStep.downloading, progress: (done: 0, total: model.fileSize)));
+    Future<File> download = _coverBranch.downloadModel(
+      model,
+      token: token,
+      cancelToken: cancelToken,
+      onProgress: (progress) => _setCoverDownload((model: model, step: RecCoverDownloadStep.downloading, progress: progress)),
+    );
+    return _installDownload(model, download, cancelToken);
+  }
 
-      /// It was about the other model
-      await _dao.deleteKv(RecKvKeys.coverLastError);
+  Future<void> _installDownload(RecCoverModelSpec model, Future<File> download, RecCancelToken cancelToken) async {
+    try {
+      File file = await download;
+      _setCoverDownload((model: model, step: RecCoverDownloadStep.waiting, progress: null));
+
+      /// Not during a run, two models at once may be too much for the memory
+      bool isChecking = false;
+      Future<void> installation = _changeCovers(() async {
+        if (cancelToken.isCancelled) {
+          /// The file is gone, or that of another download
+          return;
+        }
+        isChecking = true;
+        _setCoverDownload((model: model, step: RecCoverDownloadStep.checking, progress: null));
+        await _coverBranch.installDownload(model, file);
+      });
+
+      await Future.any([installation, cancelToken.whenCancelled]);
+      if (cancelToken.isCancelled && !isChecking) {
+        await _coverBranch.discardDownload(file);
+        throw const RecSyncException(RecStopReason.cancelled, 'Cancelled');
+      }
+      await installation;
+    } finally {
+      _coverDownloadToken = null;
+      _setCoverDownload(null);
+    }
+  }
+
+  void _setCoverDownload(RecCoverModelDownload? download) {
+    _coverDownload = download;
+    update([coverModelsId]);
+  }
+
+  void cancelCoverDownload() => _coverDownloadToken?.cancel();
+
+  /// Ranks with [model] from now on, which must be installed
+  Future<void> useCoverModel(RecCoverModelSpec model) => _changeCovers(() => _coverBranch.useModel(model), isRankingChanged: true);
+
+  /// Back to the built-in one if it is in use
+  Future<void> deleteCoverModel(RecCoverModelSpec model) => _changeCovers(() => _coverBranch.deleteModel(model), isRankingChanged: true);
+
+  /// See [RecCoverBranch.selectBackend] for what it throws, the backend is the same as before then
+  Future<void> selectCoverBackend(RecCoverBackend backend) => _changeCovers(() => _coverBranch.selectBackend(backend));
+
+  /// Tests the current cover model with every backend
+  Future<List<RecCoverBackendResult>> compareCoverBackends() => _changeCovers(_coverBranch.compareBackends);
+
+  /// Not during a run, which uses the same things
+  Future<T> _changeCovers<T>(Future<T> Function() action, {bool isRankingChanged = false}) async {
+    T result = await _exclusively(() async {
+      T result = await action();
+      if (isRankingChanged) {
+        /// It was about the other model
+        await _dao.deleteKv(RecKvKeys.coverLastError);
+      }
+      return result;
     });
     await _readStats();
-    update([rankingId]);
+    update([coverModelsId, if (isRankingChanged) rankingId]);
+    return result;
   }
 
   /// Why a gallery is where it is. Null without a model, or if the gallery isn't known with its tags.

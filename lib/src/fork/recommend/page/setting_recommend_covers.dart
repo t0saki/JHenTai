@@ -1,20 +1,18 @@
 import 'dart:math' as math;
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
-import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_head.dart';
-import 'package:jhentai/src/fork/recommend/cover/rec_cover_model_store.dart';
-import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_cover_models.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_cover_text.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
 import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:jhentai/src/service/log.dart';
-import 'package:jhentai/src/utils/toast_util.dart';
 
 /// The part of the settings page about covers
 class SettingRecommendCovers extends StatefulWidget {
@@ -27,17 +25,18 @@ class SettingRecommendCovers extends StatefulWidget {
 }
 
 class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
-  bool _isTesting = false;
-  bool _isSwitching = false;
+  /// What is going on, only one thing at a time
+  _CoverTask? _task;
 
-  /// Null before the first test of the current model
+  /// Null before the first test
   String? _testResult;
+  String? _comparison;
 
-  /// Null if the last import worked
-  String? _importError;
+  /// Why the last choice of a backend was refused
+  String? _backendError;
 
   /// Runs use the model as well
-  bool get _isIdle => !_isTesting && !_isSwitching && !widget.service.isRunning;
+  bool get _isIdle => _task == null && !widget.service.isRunning;
 
   @override
   Widget build(BuildContext context) {
@@ -48,8 +47,22 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
         _buildBudget(),
         _buildStatus(context),
         _buildSelfTest(),
-        _buildImport(context),
-        if (widget.service.stats.covers.model.isImported) _buildUseBuiltIn(),
+        RecommendCoverModels(
+          isIdle: _isIdle,
+          onBusyChanged: (isBusy) {
+            if (mounted) {
+              setState(() {
+                _task = isBusy ? _CoverTask.models : null;
+
+                /// It may have been about another model
+                _testResult = _comparison = _backendError = null;
+              });
+            }
+          },
+        ),
+        _buildBackend(context),
+        _buildThreads(),
+        _buildComparison(),
       ],
     );
   }
@@ -89,7 +102,7 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
       subtitle: Text.rich(
         TextSpan(
           children: [
-            TextSpan(text: (stats.model.isImported ? 'recommendCoverModelImported' : 'recommendCoverModelBuiltIn').trArgs([stats.model.id])),
+            TextSpan(text: (stats.model.isBuiltIn ? 'recommendCoverModelBuiltIn' : 'recommendCoverModelInstalled').trArgs([stats.model.id])),
             const TextSpan(text: '\n'),
             TextSpan(
               text: 'recommendCoversEmbedded'.trArgs([
@@ -104,6 +117,16 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
                   ? 'recommendNoCoverHead'.trArgs(['${RecConstants.coverMinPositives}', '${RecConstants.coverMinNegatives}'])
                   : 'recommendCoverHead'.trArgs([formatRecTime(head.trainedAt), formatRecCount(head.nPos), formatRecCount(head.nNeg)]),
             ),
+            if (stats.backendProblem != null)
+              TextSpan(
+                text: '\n${(switch ((stats.backendProblem!.problem, stats.backendProblem!.isGivenUp)) {
+                  (RecCoverBackendProblem.crashed, true) => 'recommendCoverBackendCrashed',
+                  (RecCoverBackendProblem.crashed, false) => 'recommendCoverBackendTestCrashed',
+                  (RecCoverBackendProblem.failed, true) => 'recommendCoverBackendFailed',
+                  (RecCoverBackendProblem.failed, false) => 'recommendCoverBackendTestFailed',
+                }).trArgs([stats.backendProblem!.backend.label])}',
+                style: TextStyle(color: UIConfig.alertColor(context)),
+              ),
             if (stats.isPaused)
               TextSpan(
                 text: '\n${'recommendCoverPaused'.trArgs(['${RecConstants.coverMaxUnfinishedStarts}'])}',
@@ -111,7 +134,7 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
               ),
             if (lastError != null)
               TextSpan(
-                text: '\n${'recommendCoverLastError'.tr}: ${_describeError(lastError)}',
+                text: '\n${'recommendCoverLastError'.tr}: ${describeStoredRecCoverError(lastError)}',
                 style: TextStyle(color: UIConfig.alertColor(context)),
               ),
           ],
@@ -123,103 +146,107 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
   Widget _buildSelfTest() {
     return ListTile(
       title: Text('recommendCoverSelfTest'.tr),
-      subtitle: Text(_isTesting ? 'recommendCoverSelfTestRunning'.tr : _testResult ?? 'recommendCoverSelfTestHint'.tr),
+      subtitle: Text(_task == _CoverTask.selfTest ? 'recommendCoverSelfTestRunning'.tr : _testResult ?? 'recommendCoverSelfTestHint'.tr),
       enabled: _isIdle,
       onTap: _runSelfTest,
     );
   }
 
-  Widget _buildImport(BuildContext context) {
-    String text = _importError ?? 'recommendCoverImportHint'.trArgs([importableCoverModel.importPage!, importableCoverModel.importFileName!]);
-    return ListTile(
-      title: Text('recommendCoverImport'.tr),
-      subtitle: Text(
-        _isSwitching ? 'recommendCoverImportRunning'.tr : text,
-        style: _importError == null || _isSwitching ? null : TextStyle(color: UIConfig.alertColor(context)),
+  Widget _buildBackend(BuildContext context) {
+    return Obx(
+      () => ListTile(
+        title: Text('recommendCoverBackend'.tr),
+        subtitle: Text(
+          _task == _CoverTask.backend ? 'recommendCoverSelfTestRunning'.tr : _backendError ?? 'recommendCoverBackendHint'.tr,
+          style: _backendError == null || _task == _CoverTask.backend ? null : TextStyle(color: UIConfig.alertColor(context)),
+        ),
+        trailing: DropdownButton<RecCoverBackend>(
+          value: recommendSetting.coverBackend.value,
+          elevation: 4,
+          alignment: AlignmentDirectional.centerEnd,
+          onChanged: _isIdle ? (RecCoverBackend? backend) => _selectBackend(backend!) : null,
+          items: [for (RecCoverBackend backend in RecCoverBackend.values) DropdownMenuItem(value: backend, child: Text(backend.label))],
+        ),
       ),
-      enabled: _isIdle,
-      onTap: _importModel,
     );
   }
 
-  Widget _buildUseBuiltIn() {
+  Widget _buildThreads() {
+    return Obx(
+      () => ListTile(
+        title: Text('recommendCoverThreads'.tr),
+        trailing: DropdownButton<int>(
+          value: recommendSetting.coverThreads.value,
+          elevation: 4,
+          alignment: AlignmentDirectional.centerEnd,
+          onChanged: (int? newValue) => recommendSetting.saveCoverThreads(newValue!),
+          items: [for (int option in RecommendSetting.coverThreadsOptions) DropdownMenuItem(value: option, child: Text('$option'))],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildComparison() {
     return ListTile(
-      title: Text('recommendCoverUseBuiltIn'.tr),
-      subtitle: Text('recommendCoverUseBuiltInHint'.tr),
+      title: Text('recommendCoverCompare'.tr),
+      subtitle: Text(_task == _CoverTask.comparison ? 'recommendCoverSelfTestRunning'.tr : _comparison ?? 'recommendCoverCompareHint'.tr),
       enabled: _isIdle,
-      onTap: () => _switchModel(widget.service.useBuiltInCoverModel),
+      onTap: _compareBackends,
     );
   }
 
-  Future<void> _importModel() async {
-    try {
-      /// Android knows no type for this extension, so there is no filter
-      FilePickerResult? result = await FilePicker.platform.pickFiles(allowCompression: false, compressionQuality: 0);
-      String? path = result?.files.single.path;
-      if (path != null) {
-        await _switchModel(() => widget.service.importCoverModel(path));
-      }
-    } catch (e, s) {
-      log.error('Pick a cover model failed', e, s);
-      toast('failed'.tr);
-    } finally {
-      await _deletePickedCopy();
-    }
-  }
-
-  /// The picker of a phone copies the file into the cache of the app
-  Future<void> _deletePickedCopy() async {
-    try {
-      await FilePicker.platform.clearTemporaryFiles();
-    } catch (e) {
-      log.debug('The file picker has no copy to delete: $e');
-    }
-  }
-
-  Future<void> _switchModel(Future<void> Function() action) async {
-    setState(() {
-      _isSwitching = true;
-      _importError = null;
-    });
-    String? error;
-    try {
-      await action();
-      toast('success'.tr);
-    } on RecCoverImportException catch (e) {
-      log.warning('The cover model was not imported', e);
-      error = e.isUnknownFile
-          ? 'recommendCoverImportUnknown'.trArgs([importableCoverModel.importPage!, importableCoverModel.importFileName!])
-          : 'recommendCoverImportTestFailed'.trArgs([e.cosine!.toStringAsFixed(4)]);
-    } catch (e, s) {
-      log.error('Switch the cover model failed', e, s);
-      error = '${'failed'.tr}: $e';
-    }
+  Future<void> _selectBackend(RecCoverBackend backend) async {
+    String? error = await _run(_CoverTask.backend, () => widget.service.selectCoverBackend(backend));
     if (mounted) {
-      setState(() {
-        _isSwitching = false;
-        _importError = error;
-        _testResult = error == null ? null : _testResult;
-      });
+      setState(() => _backendError = error == null ? null : 'recommendCoverBackendRefused'.trArgs([backend.label, error]));
     }
+  }
+
+  Future<void> _compareBackends() async {
+    String text = '';
+    String? error = await _run(_CoverTask.comparison, () async {
+      text = (await widget.service.compareCoverBackends()).map(_describeResult).join('\n');
+    });
+    if (mounted) {
+      setState(() => _comparison = error ?? text);
+    }
+  }
+
+  String _describeResult(RecCoverBackendResult result) {
+    String text = result.result != null
+        ? _describeSelfTest(result.result!)
+        : result.isAvailable
+            ? '${'failed'.tr}: ${result.error}'
+            : 'recommendCoverNotAvailable'.tr;
+    return '${result.backend.label}: $text';
   }
 
   Future<void> _runSelfTest() async {
-    setState(() => _isTesting = true);
-    String text;
-    try {
-      RecCoverSelfTestResult result = await widget.service.testCoverModel();
-      text = 'recommendCoverSelfTestResult'.trArgs([result.cosine.toStringAsFixed(4), '${result.medianMs}']);
-    } catch (e, s) {
-      log.error('Test of the cover model failed', e, s);
-      text = '${'failed'.tr}: ${_describeError('$e')}';
-    }
+    String text = '';
+    String? error = await _run(_CoverTask.selfTest, () async => text = _describeSelfTest(await widget.service.testCoverModel()));
     if (mounted) {
-      setState(() {
-        _isTesting = false;
-        _testResult = text;
-      });
+      setState(() => _testResult = error ?? text);
     }
   }
 
-  String _describeError(String error) => error.startsWith(RecCoverModelMissingException.prefix) ? 'recommendCoverModelMissing'.tr : error;
+  String _describeSelfTest(RecCoverSelfTestResult result) =>
+      'recommendCoverSelfTestResult'.trArgs([result.cosine.toStringAsFixed(4), '${result.medianMs}']);
+
+  /// Returns what went wrong
+  Future<String?> _run(_CoverTask task, Future<void> Function() action) async {
+    setState(() => _task = task);
+    try {
+      await action();
+      return null;
+    } catch (e, s) {
+      log.error('Use the cover model failed: ${task.name}', e, s);
+      return describeRecCoverError(e);
+    } finally {
+      if (mounted) {
+        setState(() => _task = null);
+      }
+    }
+  }
 }
+
+enum _CoverTask { selfTest, models, backend, comparison }

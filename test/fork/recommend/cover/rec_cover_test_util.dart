@@ -10,12 +10,17 @@ import 'package:jhentai/src/fork/recommend/cover/rec_cover_model_store.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_source.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:path/path.dart' as p;
+
+import '../../filter_test_util.dart';
 
 const String testModelId = 'model';
 
 const RecCoverModelSpec testCoverSpec = RecCoverModelSpec(
   id: testModelId,
+  description: 'description',
+  fileSize: 1,
   asset: 'model.onnx',
   inputSize: 2,
   mean: [0, 0, 0],
@@ -23,6 +28,7 @@ const RecCoverModelSpec testCoverSpec = RecCoverModelSpec(
   dimension: 3,
   inputName: 'in',
   outputName: 'out',
+  openDimensions: {},
   int8Scale: 254,
   selfTestImageAsset: 'image',
   selfTestVectorAsset: 'vector',
@@ -47,30 +53,67 @@ RecCoverHeadMeta buildHeadMeta({
   );
 }
 
-/// The SHA-256 of [importableTestBytes]
+/// The content of the file of [importableTestSpec], and of [otherTestSpec]
+const String importableTestBytes = 'a better model';
+const String otherTestBytes = 'yet another model';
+
 const RecCoverModelSpec importableTestSpec = RecCoverModelSpec(
   id: 'imported',
-  importSha256: '570f1c620892c34d54f158f17366bab760d93b06ab9e1bdd3efbf7f97ce73a35',
-  importFileName: 'model.onnx',
-  importPage: 'page',
+  description: 'description',
+  fileSize: 14,
+  origin: RecCoverModelOrigin(
+    url: 'https://models.test/model.onnx',
+    sha256: '570f1c620892c34d54f158f17366bab760d93b06ab9e1bdd3efbf7f97ce73a35',
+    page: 'https://models.test',
+    needsToken: true,
+  ),
   inputSize: 2,
   mean: [0, 0, 0],
   std: [1, 1, 1],
   dimension: 3,
   inputName: 'in',
   outputName: 'out',
+  openDimensions: {},
   int8Scale: 254,
   selfTestImageAsset: 'image',
   selfTestVectorAsset: 'vector',
 );
 
-const String importableTestBytes = 'a better model';
+const RecCoverModelSpec otherTestSpec = RecCoverModelSpec(
+  id: 'other',
+  description: 'description',
+  fileSize: 17,
+  origin: RecCoverModelOrigin(
+    url: 'https://models.test/other.onnx',
+    sha256: 'f543132a84a0281257e5797642fec347c0c3a770c3cba8991b3587f0fccc8eb1',
+    page: 'https://models.test',
+    needsToken: false,
+  ),
+  inputSize: 2,
+  mean: [0, 0, 0],
+  std: [1, 1, 1],
+  dimension: 3,
+  inputName: 'in',
+  outputName: 'out',
+  openDimensions: {},
+  int8Scale: 254,
+  selfTestImageAsset: 'image',
+  selfTestVectorAsset: 'vector',
+);
+
+/// Default settings for every test, which are saved in memory only
+void setUpCoverSettings() {
+  setUpWithoutDatabase();
+  RecommendSetting original = recommendSetting;
+  setUp(() => recommendSetting = RecommendSetting());
+  tearDown(() => recommendSetting = original);
+}
 
 /// A store in a new directory, which is deleted after the test
 RecCoverModelStore buildModelStore() {
   Directory dir = Directory.systemTemp.createTempSync('jhentai_rec_cover_test_');
   addTearDown(() => dir.deleteSync(recursive: true));
-  return RecCoverModelStore(models: const [testCoverSpec, importableTestSpec], directory: () => Directory(p.join(dir.path, 'models')));
+  return RecCoverModelStore(models: const [testCoverSpec, importableTestSpec, otherTestSpec], directory: () => Directory(p.join(dir.path, 'models')));
 }
 
 /// Of the test pictures below: a picture of the number 3, and its embedding
@@ -111,6 +154,7 @@ class FakeCoverEncoder implements RecCoverEncoder {
   int releases = 0;
   FutureOr<void> Function() onLoad = () {};
   FutureOr<void> Function() onEmbed = () {};
+  FutureOr<void> Function() onRelease = () {};
   Float32List Function(Float32List nchw) output = (nchw) => Float32List.fromList([nchw[0] - 0.5, nchw[4] - 0.5, 1]);
 
   @override
@@ -127,5 +171,8 @@ class FakeCoverEncoder implements RecCoverEncoder {
   }
 
   @override
-  Future<void> release() async => releases++;
+  Future<void> release() async {
+    releases++;
+    await onRelease();
+  }
 }

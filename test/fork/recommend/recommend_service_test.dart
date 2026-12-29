@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/exception/eh_site_exception.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_dao.dart';
 import 'package:jhentai/src/fork/recommend/rec_favorite_sync.dart';
@@ -877,6 +878,7 @@ void main() {
   test('settings survive a restart, values without an option are ignored', () async {
     expect(jsonDecode(recommendSetting.toConfigString()), {
       'autoRefresh': true, 'retentionDays': 30, 'maxPagesPerRefresh': 8, 'creatorBacklog': false, 'useCovers': true, 'coversPerRefresh': 300, //
+      'coverModel': null, 'coverBackend': 'cpu', 'coverThreads': 2, //
     });
     await recommendSetting.saveAutoRefresh(false);
     await recommendSetting.saveRetentionDays(60);
@@ -884,6 +886,9 @@ void main() {
     await recommendSetting.saveCreatorBacklog(true);
     await recommendSetting.saveUseCovers(false);
     await recommendSetting.saveCoversPerRefresh(600);
+    await recommendSetting.saveCoverModel('wd_vit_v3_224');
+    await recommendSetting.saveCoverBackend(RecCoverBackend.nnapi);
+    await recommendSetting.saveCoverThreads(4);
 
     RecommendSetting restored = RecommendSetting();
     await restored.initBean();
@@ -892,5 +897,8 @@ void main() {
     restored.applyBeanConfig('{"retentionDays": 1, "maxPagesPerRefresh": 1000, "coversPerRefresh": 7}');
     expect([restored.retentionDays.value, restored.maxPagesPerRefresh.value, restored.autoRefresh.value], [60, 16, false]);
     expect([restored.useCovers.value, restored.coversPerRefresh.value], [false, 600]);
+
+    restored.applyBeanConfig('{"coverModel": 3, "coverBackend": "tpu", "coverThreads": 64}');
+    expect([restored.coverModel.value, restored.coverBackend.value, restored.coverThreads.value], ['wd_vit_v3_224', RecCoverBackend.nnapi, 4]);
   });
 }

@@ -71,7 +71,7 @@ Future<RecCoverPixels> _readPixels(ui.Image image) async {
   return (rgba: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes), width: image.width, height: image.height);
 }
 
-/// The input of the model: [pixels] over white, centred on a white square, normalized, channel by channel.
+/// The input of the model: [pixels] over white, centred on a white square, normalized, channel by channel in the order of the model.
 /// Same as the offline reference, which the model's embeddings were evaluated with.
 Float32List coverToNchw(RecCoverPixels pixels, RecCoverModelSpec spec) {
   final int size = spec.inputSize;
@@ -89,6 +89,7 @@ Float32List coverToNchw(RecCoverPixels pixels, RecCoverModelSpec spec) {
   for (int channel = 0; channel < 3; channel++) {
     final double mean = spec.mean[channel];
     final double std = spec.std[channel];
+    final int source = spec.isBgr ? 2 - channel : channel;
     final int start = plane * channel;
     result.fillRange(start, start + plane, (1 - mean) / std);
 
@@ -97,7 +98,7 @@ Float32List coverToNchw(RecCoverPixels pixels, RecCoverModelSpec spec) {
       int to = start + (top + y) * size + left;
       for (int x = 0; x < width; x++, from += 4, to++) {
         final int alpha = rgba[from + 3];
-        final double value = alpha == 255 ? rgba[from + channel] / 255 : (rgba[from + channel] * alpha + 255 * (255 - alpha)) / (255 * 255);
+        final double value = alpha == 255 ? rgba[from + source] / 255 : (rgba[from + source] * alpha + 255 * (255 - alpha)) / (255 * 255);
         result[to] = (value - mean) / std;
       }
     }

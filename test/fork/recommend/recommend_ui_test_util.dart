@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
@@ -159,13 +161,56 @@ class FakeRecommendService extends RecommendService {
     return coverModelResult is RecCoverSelfTestResult ? coverModelResult as RecCoverSelfTestResult : throw coverModelResult;
   }
 
+  /// The state of the models of [recCoverModels], in their order
+  List<RecCoverModelState> coverModelStates = [
+    RecCoverModelState.inUse, RecCoverModelState.notInstalled, RecCoverModelState.notInstalled, RecCoverModelState.notInstalled, //
+  ];
+
   @override
-  Future<void> importCoverModel(String path) async {
-    calls.add('importCoverModel($path)');
-    if (coverModelResult is! RecCoverSelfTestResult) {
-      throw coverModelResult;
+  List<({RecCoverModelSpec model, RecCoverModelState state})> get coverModels =>
+      [for (int i = 0; i < recCoverModels.length; i++) (model: recCoverModels[i], state: coverModelStates[i])];
+
+  @override
+  RecCoverModelDownload? coverDownload;
+
+  /// Thrown by everything that changes the cover model or its backend
+  Object? coverError;
+
+  Future<void> _change(String call) async {
+    calls.add(call);
+    if (coverError != null) {
+      throw coverError!;
     }
   }
+
+  @override
+  Future<RecCoverModelSpec> importCoverModel(String path) async {
+    await _change('importCoverModel($path)');
+    return recCoverModels[1];
+  }
+
+  @override
+  Future<void> downloadCoverModel(RecCoverModelSpec model, {String? token}) => _change('downloadCoverModel(${model.id}, $token)');
+
+  @override
+  void cancelCoverDownload() => calls.add('cancelCoverDownload');
+
+  @override
+  Future<void> useCoverModel(RecCoverModelSpec model) => _change('useCoverModel(${model.id})');
+
+  @override
+  Future<void> deleteCoverModel(RecCoverModelSpec model) => _change('deleteCoverModel(${model.id})');
+
+  @override
+  Future<void> selectCoverBackend(RecCoverBackend backend) async {
+    await _change('selectCoverBackend(${backend.name})');
+    await recommendSetting.saveCoverBackend(backend);
+  }
+
+  List<RecCoverBackendResult> comparison = [];
+
+  @override
+  Future<List<RecCoverBackendResult>> compareCoverBackends() async => comparison;
 
   @override
   Future<void> setUseCovers(bool value) async {
@@ -173,8 +218,6 @@ class FakeRecommendService extends RecommendService {
     await recommendSetting.saveUseCovers(value);
   }
 
-  @override
-  Future<void> useBuiltInCoverModel() async => calls.add('useBuiltInCoverModel');
 }
 
 /// With 5 digits, which makes the tokens valid ones

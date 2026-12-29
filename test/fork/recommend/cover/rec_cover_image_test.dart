@@ -8,6 +8,8 @@ import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
 /// 4 x 4, with another mean and std for each channel
 const RecCoverModelSpec _spec = RecCoverModelSpec(
   id: 'test',
+  description: '',
+  fileSize: 0,
   asset: '',
   inputSize: 4,
   mean: [0.5, 0, 0.25],
@@ -15,6 +17,7 @@ const RecCoverModelSpec _spec = RecCoverModelSpec(
   dimension: 2,
   inputName: '',
   outputName: '',
+  openDimensions: {},
   int8Scale: 254,
   selfTestImageAsset: '',
   selfTestVectorAsset: '',
@@ -75,6 +78,30 @@ void main() {
       expect(coverToNchw(_filled(4, 4, [0, 0, 0, 0]), _spec), coverToNchw(_filled(4, 4, [255, 255, 255, 255]), _spec));
       double value = (0.4 * 100 + 0.6 * 255) / 255;
       expect(at(coverToNchw(_filled(4, 4, [0, 100, 0, 102]), _spec), 1, 2, 2), closeTo(value, 1e-6));
+    });
+
+    test('a model that takes blue first gets it first, with the mean and std of that channel', () {
+      const RecCoverModelSpec bgr = RecCoverModelSpec(
+        id: 'bgr',
+        description: '',
+        fileSize: 0,
+        asset: '',
+        inputSize: 4,
+        isBgr: true,
+        mean: [0.5, 0, 0.25],
+        std: [0.5, 1, 0.5],
+        dimension: 2,
+        inputName: '',
+        outputName: '',
+        openDimensions: {},
+        int8Scale: 254,
+        selfTestImageAsset: '',
+        selfTestVectorAsset: '',
+      );
+      Float32List nchw = coverToNchw(_filled(4, 4, [0, 51, 255, 255]), bgr);
+      expect([at(nchw, 0, 1, 1), at(nchw, 1, 1, 1), at(nchw, 2, 1, 1)], [closeTo(1, 1e-6), closeTo(0.2, 1e-6), closeTo(-0.5, 1e-6)]);
+      expect(nchw, coverToNchw(_filled(4, 4, [255, 51, 0, 255]), _spec));
+      expect(at(coverToNchw(_filled(4, 4, [255, 0, 0, 51]), bgr), 0, 1, 1), closeTo((0.8 - 0.5) / 0.5, 1e-6));
     });
 
     test('refuses other sizes', () {

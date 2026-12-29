@@ -122,8 +122,9 @@ class RecConstants {
   /// Standard deviation of what the covers add, relative to the one of the tag scores
   static const double coverWeight = 0.5;
 
-  /// An imported model must reproduce the reference embedding at least this well
+  /// A model must reproduce the reference embedding at least this well, on every backend
   static const double coverMinSelfTestCosine = 0.99;
+  static const int defaultCoverThreads = 2;
 
   static const int secondsPerDay = 86400;
 
@@ -176,9 +177,15 @@ class RecKvKeys {
   /// Technical text, exists if the covers failed in the last refresh
   static const String coverLastError = 'cover_last_error';
 
-  /// Exists while the cover model is loaded or used for the first time in a run. Found at the start of a run, the app ended meanwhile.
+  /// Exists while the cover model is tested, or loaded or used for the first time in a run. On another backend than the CPU also whenever it is
+  /// used or freed. Found when nothing of that is going on, the app ended meanwhile. The name of the [RecCoverBackend], or that a model was
+  /// about to be installed. Anything else is the CPU.
   static const String coverStarting = 'cover_starting';
 
-  /// How often in a row that happened
+  /// How often in a row that happened on the CPU
   static const String coverUnfinishedStarts = 'cover_unfinished_starts';
+
+  /// '<name of the RecCoverBackendProblem>:<name of the backend>', and ':given_up' if it was in use and set back to the CPU. Exists until the
+  /// user chooses one.
+  static const String coverBackendProblem = 'cover_backend_problem';
 }

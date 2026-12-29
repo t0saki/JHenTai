@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_download.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_head.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_image.dart';
@@ -15,7 +17,16 @@ import 'package:jhentai/src/fork/recommend/cover/rec_cover_vector.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_dao.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:jhentai/src/service/log.dart';
+
+enum RecCoverBackendProblem {
+  /// The app ended while it was in use
+  crashed,
+
+  /// It couldn't be used, or gave something else than the reference
+  failed,
+}
 
 /// What the settings page shows about the covers
 class RecCoverStats {
@@ -35,6 +46,10 @@ class RecCoverStats {
   /// See [RecConstants.coverMaxUnfinishedStarts]
   final bool isPaused;
 
+  /// The backend that had a problem, and whether it was in use and therefore given up for the CPU. Null if that didn't happen since one was
+  /// chosen.
+  final ({RecCoverBackend backend, RecCoverBackendProblem problem, bool isGivenUp})? backendProblem;
+
   const RecCoverStats({
     this.model = builtInCoverModel,
     this.embeddedFavorites = 0,
@@ -42,11 +57,15 @@ class RecCoverStats {
     this.head,
     this.lastError,
     this.isPaused = false,
+    this.backendProblem,
   });
 }
 
 /// [medianMs] is per image, from the encoded picture to the embedding
 typedef RecCoverSelfTestResult = ({double cosine, int medianMs});
+
+/// [result] is null if the backend isn't available or failed, which [error] tells in technical text
+typedef RecCoverBackendResult = ({RecCoverBackend backend, bool isAvailable, RecCoverSelfTestResult? result, String? error});
 
 /// The second opinion of the recommender: which covers look like those of the favorites.
 ///
@@ -57,9 +76,13 @@ typedef RecCoverSelfTestResult = ({double cosine, int medianMs});
 class RecCoverBranch {
   static const int _selfTestRuns = 5;
 
+  /// Value of [RecKvKeys.coverStarting] while a model is tested that isn't installed yet
+  static const String _installMarker = 'install';
+
   final RecDao dao;
   final RecCoverSource source;
   final RecCoverModelStore models;
+  final RecCoverDownloader downloader;
   final RecCoverEncoderFactory _createEncoder;
   final RecCoverDecoder _decode;
   final RecCoverTrainer _train;
@@ -68,10 +91,14 @@ class RecCoverBranch {
   /// For the decoder, which belongs to the engine and could keep a run waiting forever
   final Duration decodeTimeout;
 
+  /// Starts of the model that are going on in this process, see [_recordStart]
+  int _recordedStarts = 0;
+
   RecCoverBranch({
     required this.dao,
     RecCoverSource? source,
     RecCoverModelStore? models,
+    RecCoverDownloader? downloader,
     RecCoverEncoderFactory? createEncoder,
     RecCoverDecoder? decode,
     RecCoverTrainer? train,
@@ -79,6 +106,7 @@ class RecCoverBranch {
     this.decodeTimeout = const Duration(seconds: 30),
   })  : source = source ?? recCoverSource,
         models = models ?? RecCoverModelStore(),
+        downloader = downloader ?? RecCoverDownloader(),
         _createEncoder = createEncoder ?? RecOrtCoverEncoder.new,
         _decode = decode ?? decodeCover,
         _train = train ?? trainCoverHeadInIsolate,
@@ -99,6 +127,7 @@ class RecCoverBranch {
     RecProgressCallback? onProgress,
     VoidCallback? onScored,
   }) async {
+    await noteUnfinishedStart();
     if (await _isPausedAfterCrashes()) {
       log.warning('The covers are paused, the app ended too often while the model was started');
       return;
@@ -129,34 +158,62 @@ class RecCoverBranch {
 
   // ---------------------------------------------------------------- crashes
 
-  /// An error of the runtime of the model can end the app, and the next automatic refresh would do it again. So it is recorded before that
-  /// can happen, and no longer than necessary: the app may as well be closed by the user.
-  Future<T> _recordStart<T>(Future<T> Function() action) async {
-    await dao.setKvInt(RecKvKeys.coverStarting, 1);
+  /// An error of the runtime of the model, or of a driver, can end the app, and the next automatic refresh would do it again. So it is recorded
+  /// before that can happen, and no longer than necessary: the app may as well be closed by the user. [marker] is the name of the backend or
+  /// [_installMarker].
+  Future<T> _recordStart<T>(String marker, Future<T> Function() action) async {
+    await noteUnfinishedStart();
+    _recordedStarts++;
     try {
+      await dao.setKv(RecKvKeys.coverStarting, marker);
       return await action();
     } finally {
-      await dao.deleteKv(RecKvKeys.coverStarting);
+      _recordedStarts--;
+      if (_recordedStarts == 0) {
+        await dao.deleteKv(RecKvKeys.coverStarting);
+      }
     }
   }
 
-  /// Counts the start that didn't end, if there is one
-  Future<bool> _isPausedAfterCrashes() {
-    return dao.transaction(() async {
-      int unfinished = await dao.getKvInt(RecKvKeys.coverUnfinishedStarts) ?? 0;
-      if (await dao.getKv(RecKvKeys.coverStarting) != null) {
-        unfinished++;
-        await dao.setKvInt(RecKvKeys.coverUnfinishedStarts, unfinished);
-        await dao.deleteKv(RecKvKeys.coverStarting);
-      }
-      return unfinished >= RecConstants.coverMaxUnfinishedStarts;
-    });
+  /// Drivers may crash at any time, not only at the start. The CPU has proven itself with the first embedding.
+  Future<T> _recordUse<T>(RecCoverBackend backend, Future<T> Function() action, {bool isProven = true}) =>
+      backend == RecCoverBackend.cpu && isProven ? action() : _recordStart(backend.name, action);
+
+  /// Draws the conclusions if the app ended during a start: another backend than the CPU isn't used again, one on the CPU is counted. A model
+  /// that was to be installed isn't, which is enough. Call it before anything that starts the model, the sooner the better.
+  Future<void> noteUnfinishedStart() async {
+    if (_recordedStarts > 0) {
+      return;
+    }
+    String? name = await dao.getKv(RecKvKeys.coverStarting);
+    if (name == null) {
+      return;
+    }
+    if (name == _installMarker) {
+      log.warning('The app ended while a cover model was tested to be installed');
+      await dao.deleteKv(RecKvKeys.coverStarting);
+      return;
+    }
+
+    RecCoverBackend backend = RecCoverBackend.values.where((backend) => backend.name == name).firstOrNull ?? RecCoverBackend.cpu;
+    log.warning('The app ended while the cover model was started with ${backend.label}');
+    if (backend == RecCoverBackend.cpu) {
+      await dao.setKvInt(RecKvKeys.coverUnfinishedStarts, (await dao.getKvInt(RecKvKeys.coverUnfinishedStarts) ?? 0) + 1);
+    } else {
+      await _giveUpBackend(backend, RecCoverBackendProblem.crashed);
+    }
+    await dao.deleteKv(RecKvKeys.coverStarting);
   }
 
-  /// Ends the pause, and makes the next one as far away as at first
+  Future<bool> _isPausedAfterCrashes() async =>
+      (await dao.getKvInt(RecKvKeys.coverUnfinishedStarts) ?? 0) >= RecConstants.coverMaxUnfinishedStarts;
+
+  /// Ends the pause, and makes the next one as far away as at first. A start that is going on stays recorded.
   Future<void> forgetCrashes() {
     return dao.transaction(() async {
-      await dao.deleteKv(RecKvKeys.coverStarting);
+      if (_recordedStarts == 0) {
+        await dao.deleteKv(RecKvKeys.coverStarting);
+      }
       await dao.deleteKv(RecKvKeys.coverUnfinishedStarts);
     });
   }
@@ -182,17 +239,48 @@ class RecCoverBranch {
       return;
     }
 
-    RecCoverEncoder encoder = _createEncoder(spec, models.fileOf(spec));
+    /// Without a model there is no point in downloading covers
+    ({RecCoverEncoder encoder, RecCoverBackend backend}) started = await _startEncoder(spec);
+    RecCoverEncoder encoder = started.encoder;
     try {
-      /// Without a model there is no point in downloading covers
-      await _recordStart(encoder.load);
       check();
       onEmbedding?.call();
       onProgress?.call((done: 0, total: tasks.length));
-      await _embedTasks(spec, encoder, tasks, now: now, check: check, cancelToken: cancelToken, onProgress: onProgress);
+      await _embedTasks(spec, encoder, tasks, backend: started.backend, now: now, check: check, cancelToken: cancelToken, onProgress: onProgress);
     } finally {
       /// It takes a lot of memory
+      await _recordUse(started.backend, encoder.release);
+    }
+  }
+
+  /// The model on the chosen backend. Another one than the CPU has to prove every time that it works, an update of the system may have changed
+  /// its driver. If it doesn't, it's the CPU from then on.
+  Future<({RecCoverEncoder encoder, RecCoverBackend backend})> _startEncoder(RecCoverModelSpec spec) async {
+    RecCoverRuntime runtime = _runtime;
+    if (runtime.backend != RecCoverBackend.cpu) {
+      RecCoverEncoder encoder = _createEncoder(spec, models.fileOf(spec), runtime);
+      try {
+        RecCoverSelfTestResult result = await _recordStart(runtime.backend.name, () => _compareWithReference(spec, encoder, runs: 1));
+        if (_isPassed(result)) {
+          return (encoder: encoder, backend: runtime.backend);
+        }
+        log.warning('The cover model gives cosine ${result.cosine} with ${runtime.backend.label}, use the CPU');
+      } on RecCoverModelMissingException {
+        rethrow;
+      } catch (e) {
+        log.warning('The cover model does not work with ${runtime.backend.label}, use the CPU', e);
+      }
+      await _recordUse(runtime.backend, encoder.release);
+      await _giveUpBackend(runtime.backend, RecCoverBackendProblem.failed);
+    }
+
+    RecCoverEncoder encoder = _createEncoder(spec, models.fileOf(spec), (backend: RecCoverBackend.cpu, threads: runtime.threads));
+    try {
+      await _recordStart(RecCoverBackend.cpu.name, encoder.load);
+      return (encoder: encoder, backend: RecCoverBackend.cpu);
+    } catch (_) {
       await encoder.release();
+      rethrow;
     }
   }
 
@@ -200,6 +288,7 @@ class RecCoverBranch {
     RecCoverModelSpec spec,
     RecCoverEncoder encoder,
     List<RecCoverTask> tasks, {
+    required RecCoverBackend backend,
     required int now,
     required void Function() check,
     RecCancelToken? cancelToken,
@@ -232,7 +321,7 @@ class RecCoverBranch {
       Float32List? embedding;
       if (input != null) {
         Float32List pixels = input;
-        Float32List output = isModelProven ? await encoder.embed(pixels) : await _recordStart(() => encoder.embed(pixels));
+        Float32List output = await _recordUse(backend, () => encoder.embed(pixels), isProven: isModelProven);
         embedding = normalizeVector(_checkOutput(spec, output));
         if (!isModelProven) {
           isModelProven = true;
@@ -393,7 +482,8 @@ class RecCoverBranch {
       embeddedCandidates: await dao.countEmbeddedCandidates(model: spec.id),
       head: await dao.loadCoverHeadMeta(model: spec.id),
       lastError: await dao.getKv(RecKvKeys.coverLastError),
-      isPaused: (await dao.getKvInt(RecKvKeys.coverUnfinishedStarts) ?? 0) >= RecConstants.coverMaxUnfinishedStarts,
+      isPaused: await _isPausedAfterCrashes(),
+      backendProblem: _parseBackendProblem(await dao.getKv(RecKvKeys.coverBackendProblem)),
     );
   }
 
@@ -401,23 +491,27 @@ class RecCoverBranch {
   /// pause after crashes.
   Future<RecCoverSelfTestResult> selfTest() async {
     RecCoverModelSpec spec = models.active;
-    RecCoverSelfTestResult result = await _selfTest(spec, models.fileOf(spec));
-    if (result.cosine >= RecConstants.coverMinSelfTestCosine) {
+    RecCoverSelfTestResult result = await _selfTest(spec, models.fileOf(spec), _runtime);
+    if (_isPassed(result)) {
       await forgetCrashes();
     }
     return result;
   }
 
-  Future<RecCoverSelfTestResult> _selfTest(RecCoverModelSpec spec, File? file) async {
-    RecCoverEncoder encoder = _createEncoder(spec, file);
+  /// Not a number is no pass
+  static bool _isPassed(RecCoverSelfTestResult result) => result.cosine >= RecConstants.coverMinSelfTestCosine;
+
+  /// [marker] is that of [_recordStart], the backend if null
+  Future<RecCoverSelfTestResult> _selfTest(RecCoverModelSpec spec, File? file, RecCoverRuntime runtime, {String? marker}) async {
+    RecCoverEncoder encoder = _createEncoder(spec, file, runtime);
     try {
-      return await _compareWithReference(spec, encoder);
+      return await _recordStart(marker ?? runtime.backend.name, () => _compareWithReference(spec, encoder, runs: _selfTestRuns));
     } finally {
-      await encoder.release();
+      await _recordUse(runtime.backend, encoder.release);
     }
   }
 
-  Future<RecCoverSelfTestResult> _compareWithReference(RecCoverModelSpec spec, RecCoverEncoder encoder) async {
+  Future<RecCoverSelfTestResult> _compareWithReference(RecCoverModelSpec spec, RecCoverEncoder encoder, {required int runs}) async {
     await encoder.load();
     ByteData image = await _loadAsset(spec.selfTestImageAsset);
     ByteData expected = await _loadAsset(spec.selfTestVectorAsset);
@@ -425,49 +519,161 @@ class RecCoverBranch {
 
     late Float32List output;
     List<int> durations = [];
-    for (int i = 0; i < _selfTestRuns; i++) {
+    for (int i = 0; i < runs; i++) {
       Stopwatch stopwatch = Stopwatch()..start();
       RecCoverPixels pixels = await _decode(image.buffer.asUint8List(image.offsetInBytes, image.lengthInBytes), spec.inputSize).timeout(decodeTimeout);
       output = _checkOutput(spec, await encoder.embed(coverToNchw(pixels, spec)));
       durations.add(stopwatch.elapsedMilliseconds);
     }
     durations.sort();
-    return (cosine: cosineSimilarity(output, reference), medianMs: durations[_selfTestRuns ~/ 2]);
+    return (cosine: cosineSimilarity(output, reference), medianMs: durations[runs ~/ 2]);
+  }
+
+  // ---------------------------------------------------------------- backends, not during a run
+
+  static RecCoverRuntime get _runtime => (backend: recommendSetting.coverBackend.value, threads: recommendSetting.coverThreads.value);
+
+  /// Uses [backend] from now on if the self-test of the current model passes with it. Otherwise nothing changes: throws a
+  /// [RecCoverInstallException] or a [RecCoverBackendUnavailableException], or whatever else went wrong.
+  Future<void> selectBackend(RecCoverBackend backend) async {
+    if (backend != RecCoverBackend.cpu) {
+      RecCoverModelSpec spec = models.active;
+      RecCoverSelfTestResult result = await _selfTest(spec, models.fileOf(spec), (backend: backend, threads: _runtime.threads));
+      if (!_isPassed(result)) {
+        throw RecCoverInstallException.selfTestFailed(result.cosine);
+      }
+      log.info('The cover model uses ${backend.label}, cosine ${result.cosine}, ${result.medianMs} ms');
+    }
+    await recommendSetting.saveCoverBackend(backend);
+    await dao.deleteKv(RecKvKeys.coverBackendProblem);
+  }
+
+  /// Tests the current model with every backend. Changes nothing.
+  Future<List<RecCoverBackendResult>> compareBackends() async {
+    RecCoverModelSpec spec = models.active;
+    List<RecCoverBackendResult> results = [];
+    for (RecCoverBackend backend in RecCoverBackend.values) {
+      try {
+        RecCoverSelfTestResult result = await _selfTest(spec, models.fileOf(spec), (backend: backend, threads: _runtime.threads));
+        results.add((backend: backend, isAvailable: true, result: result, error: null));
+      } on RecCoverModelMissingException {
+        rethrow;
+      } catch (e) {
+        log.warning('The cover model does not work with ${backend.label}', e);
+        results.add((backend: backend, isAvailable: e is! RecCoverBackendUnavailableException, result: null, error: '$e'));
+      }
+    }
+    log.info('Cover backends of ${spec.id}: $results');
+    return results;
+  }
+
+  /// Records the problem. If [backend] is the one in use and not only tried, it's the CPU from now on.
+  Future<void> _giveUpBackend(RecCoverBackend backend, RecCoverBackendProblem problem) async {
+    bool isInUse = recommendSetting.coverBackend.value == backend;
+    if (isInUse) {
+      await recommendSetting.saveCoverBackend(RecCoverBackend.cpu);
+    }
+    await dao.setKv(RecKvKeys.coverBackendProblem, [problem.name, backend.name, if (isInUse) _givenUp].join(':'));
+  }
+
+  static const String _givenUp = 'given_up';
+
+  static ({RecCoverBackend backend, RecCoverBackendProblem problem, bool isGivenUp})? _parseBackendProblem(String? text) {
+    List<String> parts = text?.split(':') ?? const [];
+    RecCoverBackendProblem? problem = RecCoverBackendProblem.values.where((problem) => problem.name == parts.elementAtOrNull(0)).firstOrNull;
+    RecCoverBackend? backend = RecCoverBackend.values.where((backend) => backend.name == parts.elementAtOrNull(1)).firstOrNull;
+    return problem == null || backend == null ? null : (backend: backend, problem: problem, isGivenUp: parts.elementAtOrNull(2) == _givenUp);
   }
 
   // ---------------------------------------------------------------- models, not during a run
 
-  /// Uses the model in [file] from now on, if it is a known one and works on this device. [file] itself is left alone. Otherwise nothing
-  /// changes: throws a [RecCoverImportException], or whatever else went wrong.
-  Future<void> importModel(File file) async {
+  /// Installs the model in [file], if it is a known one and works on this device. [file] itself is left alone. Returns the model, which isn't
+  /// used before [useModel]. Otherwise nothing changes: throws a [RecCoverInstallException], or whatever else went wrong.
+  Future<RecCoverModelSpec> importModel(File file) async {
     RecCoverModelSpec? spec = await models.identify(file);
     if (spec == null) {
-      throw const RecCoverImportException.unknownFile();
+      throw const RecCoverInstallException(RecCoverInstallError.unknownFile);
     }
 
-    File staged = await models.stage(file, spec);
+    File partial = await models.createPartialFile(spec, isDownload: false);
     try {
-      RecCoverSelfTestResult result = await _selfTest(spec, staged);
-
-      /// Not a number is no pass
-      if (!(result.cosine >= RecConstants.coverMinSelfTestCosine)) {
-        throw RecCoverImportException.selfTestFailed(result.cosine);
-      }
-      await models.activate(staged, spec);
-      await forgetCrashes();
-      log.info('Imported the cover model ${spec.id}, cosine ${result.cosine}, ${result.medianMs} ms');
+      await file.copy(partial.path);
+      await _testAndInstall(spec, partial);
+      return spec;
     } finally {
-      if (await staged.exists()) {
-        await staged.delete();
-      }
+      await _deleteIfExists(partial);
     }
   }
 
-  /// Deletes the imported model
-  Future<void> useBuiltInModel() async {
-    await models.deleteImported();
+  /// The first half of a download, may go on during a run. See [RecCoverDownloader.download]. Then call [installDownload].
+  Future<File> downloadModel(RecCoverModelSpec spec, {String? token, RecCancelToken? cancelToken, RecProgressCallback? onProgress}) async {
+    File partial = await models.createPartialFile(spec, isDownload: true);
+    await downloader.download(spec, partial, token: token, cancelToken: cancelToken, onProgress: onProgress);
+    return partial;
+  }
+
+  /// Same as [importModel] for the result of [downloadModel], which is gone afterwards in any case
+  Future<void> installDownload(RecCoverModelSpec spec, File partial) async {
+    try {
+      if ((await models.identify(partial))?.id != spec.id) {
+        throw const RecCoverInstallException(RecCoverInstallError.wrongFile);
+      }
+      await _testAndInstall(spec, partial);
+    } finally {
+      await _deleteIfExists(partial);
+    }
+  }
+
+  /// On the CPU, which every model has to work with
+  Future<void> _testAndInstall(RecCoverModelSpec spec, File partial) async {
+    RecCoverRuntime runtime = (backend: RecCoverBackend.cpu, threads: _runtime.threads);
+    RecCoverSelfTestResult result = await _selfTest(spec, partial, runtime, marker: _installMarker);
+    if (!_isPassed(result)) {
+      throw RecCoverInstallException.selfTestFailed(result.cosine);
+    }
+    await models.install(partial, spec);
+    log.info('Installed the cover model ${spec.id}, cosine ${result.cosine}, ${result.medianMs} ms');
+  }
+
+  /// Instead of [installDownload]
+  Future<void> discardDownload(File partial) => _deleteIfExists(partial);
+
+  static Future<void> _deleteIfExists(File file) async {
+    if (await file.exists()) {
+      await file.delete();
+    }
+  }
+
+  /// Ranks with [spec] from now on, which must be installed. If it doesn't work with the chosen backend, that is the CPU from now on.
+  Future<void> useModel(RecCoverModelSpec spec) async {
+    if (!models.isInstalled(spec)) {
+      throw RecCoverModelMissingException(models.fileOf(spec)!.path);
+    }
+
+    RecCoverRuntime runtime = _runtime;
+    if (runtime.backend != RecCoverBackend.cpu) {
+      bool isPassed = false;
+      try {
+        isPassed = _isPassed(await _selfTest(spec, models.fileOf(spec), runtime));
+      } catch (e) {
+        log.warning('The cover model ${spec.id} does not work with ${runtime.backend.label}', e);
+      }
+      if (!isPassed) {
+        await _giveUpBackend(runtime.backend, RecCoverBackendProblem.failed);
+      }
+    }
+    await models.activate(spec);
 
     /// They were those of the other model
     await forgetCrashes();
+  }
+
+  /// If it is in use, the built-in one is used from now on
+  Future<void> deleteModel(RecCoverModelSpec spec) async {
+    bool isActive = models.active.id == spec.id;
+    await models.delete(spec);
+    if (isActive) {
+      await forgetCrashes();
+    }
   }
 }

@@ -2,12 +2,15 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_model_store.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_dao.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:path/path.dart' as p;
 
 import '../../filter_test_util.dart';
@@ -16,30 +19,31 @@ import 'rec_cover_test_util.dart';
 
 void main() {
   setUpLog();
+  setUpCoverSettings();
 
   late RecDao dao;
   late RecCoverModelStore models;
   late Directory downloads;
   late RecCoverBranch branch;
 
-  /// Every encoder that was made, with its model and its file
-  late List<({String model, String? path, FakeCoverEncoder encoder})> encoders;
-  late void Function(FakeCoverEncoder encoder) onCreate;
+  /// Every encoder that was made, with its model, its file and its backend
+  late List<({String model, String? path, RecCoverRuntime runtime, FakeCoverEncoder encoder})> encoders;
+  late void Function(RecCoverRuntime runtime, FakeCoverEncoder encoder) onCreate;
 
   setUp(() {
     dao = openMemoryDao();
     models = buildModelStore();
     downloads = Directory.systemTemp.createTempSync('jhentai_rec_cover_download_');
     encoders = [];
-    onCreate = (_) {};
+    onCreate = (_, __) {};
     branch = RecCoverBranch(
       dao: dao,
       models: models,
       source: FakeCoverSource(),
-      createEncoder: (spec, file) {
+      createEncoder: (spec, file, runtime) {
         FakeCoverEncoder encoder = FakeCoverEncoder();
-        encoders.add((model: spec.id, path: file?.path, encoder: encoder));
-        onCreate(encoder);
+        encoders.add((model: spec.id, path: file?.path, runtime: runtime, encoder: encoder));
+        onCreate(runtime, encoder);
         return encoder;
       },
       decode: fakeDecodeCover,
@@ -53,105 +57,188 @@ void main() {
 
   File download(String content) => File(p.join(downloads.path, 'model.onnx'))..writeAsStringSync(content);
 
-  File imported() => models.fileOf(importableTestSpec)!;
+  File installed(RecCoverModelSpec model) => models.fileOf(model)!;
 
-  /// Everything in the directory of the imported models
-  List<String> stored() => imported().parent.existsSync() ? [for (FileSystemEntity file in imported().parent.listSync()) p.basename(file.path)] : [];
+  /// Everything in the directory of the models
+  List<String> stored() {
+    Directory directory = installed(importableTestSpec).parent;
+    return directory.existsSync() ? ([for (FileSystemEntity file in directory.listSync()) p.basename(file.path)]..sort()) : [];
+  }
 
-  Matcher throwsImport({required bool isUnknownFile}) =>
-      throwsA(isA<RecCoverImportException>().having((e) => e.isUnknownFile, 'isUnknownFile', isUnknownFile));
+  Matcher throwsInstall(RecCoverInstallError reason) => throwsA(isA<RecCoverInstallException>().having((e) => e.reason, 'reason', reason));
 
-  test('registry', () {
-    expect(recCoverModels.map((model) => model.id).toSet(), hasLength(recCoverModels.length));
-    expect(recCoverModels.map((model) => model.isImported), [false, true]);
-    expect(importableCoverModel.importSha256, matches(RegExp(r'^[0-9a-f]{64}$')));
-    expect([importableCoverModel.importFileName, importableCoverModel.importPage], everyElement(isNotEmpty));
-    for (RecCoverModelSpec model in recCoverModels) {
-      expect(File(model.selfTestImageAsset).existsSync(), isTrue);
-      expect(File(model.selfTestVectorAsset).lengthSync(), model.dimension * 4);
-    }
+  group('registry', () {
+    test('is complete', () {
+      expect(recCoverModels.map((model) => model.id), ['anime_ages_mnv3_384', 'animetimm_mnv4s_384', 'animetimm_mnv3l_384', 'wd_vit_v3_224']);
+      expect(recCoverModels.map((model) => model.isBuiltIn), [true, false, false, false]);
+      expect(recCoverModels.map((model) => model.origin?.needsToken), [null, true, true, false]);
+      expect(recCoverModels.map((model) => model.isBgr), [false, false, false, true]);
+      expect(recCoverModels.map((model) => model.origin?.sha256).toSet(), hasLength(4));
+      for (RecCoverModelSpec model in recCoverModels) {
+        expect([model.mean, model.std], everyElement(hasLength(3)));
+        expect(File(model.selfTestVectorAsset).lengthSync(), model.dimension * 4);
+
+        /// The size of a PNG is at the same place in every file
+        ByteData png = ByteData.sublistView(File(model.selfTestImageAsset).readAsBytesSync());
+        expect([png.getUint32(16), png.getUint32(20)], [model.inputSize, model.inputSize]);
+
+        RecCoverModelOrigin? origin = model.origin;
+        if (origin != null) {
+          expect(origin.sha256, matches(RegExp(r'^[0-9a-f]{64}$')));
+          expect(Uri.parse(origin.url).scheme, 'https');
+
+          /// The token goes to this host only
+          expect(Uri.parse(origin.url).host == 'huggingface.co', origin.needsToken);
+          expect(origin.url, startsWith(origin.needsToken ? '${origin.page}/resolve/' : 'https://github.com/t0saki/JHenTai/releases/download/'));
+        }
+      }
+    });
+
+    test('the files lie next to the database', () {
+      RecCoverModelStore store = RecCoverModelStore();
+      expect(store.fileOf(builtInCoverModel), isNull);
+      expect(p.split(store.fileOf(wdVitCoverModel)!.path).reversed.take(2), ['wd_vit_v3_224.onnx', 'fork_cover_model']);
+      expect(store.active, same(builtInCoverModel));
+    });
+
+    test('files are recognized by their hash', () async {
+      expect(await models.identify(download(importableTestBytes)), same(importableTestSpec));
+      expect(await models.identify(download(otherTestBytes)), same(otherTestSpec));
+      expect(await models.identify(download('$importableTestBytes ')), isNull);
+      expect(await models.identify(download('')), isNull);
+      await expectLater(models.identify(File(p.join(downloads.path, 'none'))), throwsA(isA<FileSystemException>()));
+    });
   });
 
-  test('lies next to the database', () {
-    RecCoverModelStore store = RecCoverModelStore();
-    expect(store.fileOf(builtInCoverModel), isNull);
-    expect(p.split(store.fileOf(importableCoverModel)!.path).reversed.take(2), ['animetimm_mnv4s_384.onnx', 'fork_cover_model']);
-    expect(store.active, same(builtInCoverModel));
+  group('the model in use', () {
+    late RecCoverModelStore store;
+
+    setUp(() => store = RecCoverModelStore(directory: () => Directory(p.join(downloads.path, 'models'))));
+
+    void put(RecCoverModelSpec model) => store.fileOf(model)!
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('');
+
+    test('is the chosen one as long as its file is there', () async {
+      put(wdVitCoverModel);
+      put(mobileNetV3CoverModel);
+      expect(store.active, same(builtInCoverModel));
+      await store.activate(wdVitCoverModel);
+      expect(store.active, same(wdVitCoverModel));
+      store.fileOf(wdVitCoverModel)!.deleteSync();
+      expect(store.active, same(builtInCoverModel));
+      put(wdVitCoverModel);
+      expect(store.active, same(wdVitCoverModel));
+
+      recommendSetting.coverModel.value = 'from another version';
+      expect(store.active, same(builtInCoverModel));
+    });
+
+    test('is the imported one of an installation that has no setting for it yet', () async {
+      put(mobileNetV4CoverModel);
+      expect(store.active, same(mobileNetV4CoverModel));
+
+      /// Chosen by the user, so the file doesn't matter any more
+      await store.activate(builtInCoverModel);
+      expect(store.active, same(builtInCoverModel));
+    });
+
+    test('does not change by installing one, not even that one', () async {
+      put(wdVitCoverModel);
+      File partial = await store.createPartialFile(mobileNetV4CoverModel, isDownload: true)
+        ..writeAsStringSync('');
+      await store.install(partial, mobileNetV4CoverModel);
+      expect([store.isInstalled(mobileNetV4CoverModel), store.active], [true, same(builtInCoverModel)]);
+    });
+
+    test('does not change by installing the one of the setting again, whose file was gone', () async {
+      await store.activate(wdVitCoverModel);
+      expect(store.active, same(builtInCoverModel));
+      File partial = await store.createPartialFile(wdVitCoverModel, isDownload: true)
+        ..writeAsStringSync('');
+      await store.install(partial, wdVitCoverModel);
+      expect([store.isInstalled(wdVitCoverModel), store.active], [true, same(builtInCoverModel)]);
+
+      /// But the one in use stays it
+      await store.activate(wdVitCoverModel);
+      partial = await store.createPartialFile(wdVitCoverModel, isDownload: true)
+        ..writeAsStringSync('');
+      await store.install(partial, wdVitCoverModel);
+      expect(store.active, same(wdVitCoverModel));
+    });
+
+    test('is the built-in one after deleting it, others are left alone', () async {
+      put(wdVitCoverModel);
+      put(mobileNetV3CoverModel);
+      await store.activate(wdVitCoverModel);
+      await store.delete(mobileNetV3CoverModel);
+      expect([store.active, store.isInstalled(mobileNetV3CoverModel)], [same(wdVitCoverModel), false]);
+      await store.delete(wdVitCoverModel);
+      expect([store.active, recommendSetting.coverModel.value], [same(builtInCoverModel), builtInCoverModel.id]);
+    });
+
+    test('partial files are deleted, and never count', () async {
+      put(mobileNetV3CoverModel);
+      for (bool isDownload in [true, false]) {
+        (await store.createPartialFile(mobileNetV4CoverModel, isDownload: isDownload)).writeAsStringSync('half');
+      }
+      expect(store.active, same(builtInCoverModel));
+      await store.deletePartialFiles();
+      expect(store.fileOf(mobileNetV3CoverModel)!.parent.listSync().map((file) => p.basename(file.path)), ['animetimm_mnv3l_384.onnx']);
+    });
   });
 
-  test('files are recognized by their hash', () async {
-    expect(await models.identify(download(importableTestBytes)), same(importableTestSpec));
-    expect(await models.identify(download('$importableTestBytes ')), isNull);
-    expect(await models.identify(download('')), isNull);
-    await expectLater(models.identify(File(p.join(downloads.path, 'none'))), throwsA(isA<FileSystemException>()));
-  });
+  group('import', () {
+    test('an unknown file is refused before anything is copied', () async {
+      await expectLater(branch.importModel(download('something else')), throwsInstall(RecCoverInstallError.unknownFile));
+      expect([models.active, stored(), encoders], [same(testCoverSpec), isEmpty, isEmpty]);
+    });
 
-  test('an unknown file is refused before anything is copied', () async {
-    await expectLater(branch.importModel(download('something else')), throwsImport(isUnknownFile: true));
-    expect([models.active, stored(), encoders], [same(testCoverSpec), isEmpty, isEmpty]);
-  });
+    test('a known file that works is installed, and used when the user says so', () async {
+      File file = download(importableTestBytes);
+      expect(await branch.importModel(file), same(importableTestSpec));
+      expect(await branch.importModel(download(otherTestBytes)), same(otherTestSpec));
+      expect([models.active, stored()], [same(testCoverSpec), ['imported.onnx', 'other.onnx']]);
+      expect([installed(importableTestSpec).readAsStringSync(), file.existsSync()], [importableTestBytes, true]);
 
-  test('a known file that works is used from then on', () async {
-    File file = download(importableTestBytes);
-    await branch.importModel(file);
+      /// Tested before it got its name, and not kept
+      expect((encoders.first.model, encoders.first.path), ('imported', '${installed(importableTestSpec).path}.import.part'));
+      expect(encoders.map((e) => e.encoder.releases), [1, 1]);
 
-    expect(models.active, same(importableTestSpec));
-    expect(stored(), ['imported.onnx']);
-    expect([imported().readAsStringSync(), file.existsSync()], [importableTestBytes, true]);
+      await branch.useModel(importableTestSpec);
+      await branch.selfTest();
+      expect((encoders.last.model, encoders.last.path, encoders.length), ('imported', installed(importableTestSpec).path, 3));
+      expect((await branch.loadStats()).model, same(importableTestSpec));
 
-    /// Tested before it got its name, and not kept
-    expect(encoders.map((e) => (e.model, e.path)), [('imported', '${imported().path}.part')]);
-    expect(encoders.single.encoder.releases, 1);
+      await branch.deleteModel(importableTestSpec);
+      expect([models.active, stored()], [same(testCoverSpec), ['other.onnx']]);
+      await expectLater(branch.useModel(importableTestSpec), throwsA(isA<RecCoverModelMissingException>()));
+    });
 
-    await branch.selfTest();
-    expect((encoders.last.model, encoders.last.path, encoders.length), ('imported', imported().path, 2));
-    expect((await branch.loadStats()).model, same(importableTestSpec));
-  });
+    test('one that gives something else, or can not be loaded, is refused and deleted', () async {
+      for (Float32List output in [
+        Float32List.fromList([0.5, -0.2, 1]),
+        Float32List.fromList([double.nan, 0, 0]),
+        Float32List(3),
+      ]) {
+        onCreate = (_, encoder) => encoder.output = (_) => output;
+        await expectLater(branch.importModel(download(importableTestBytes)), throwsInstall(RecCoverInstallError.selfTestFailed));
+        expect([models.active, stored(), encoders.last.encoder.releases], [same(testCoverSpec), isEmpty, 1]);
+      }
+      onCreate = (_, encoder) => encoder.onLoad = () => throw StateError('bad graph');
+      await expectLater(branch.importModel(download(importableTestBytes)), throwsStateError);
+      expect(stored(), isEmpty);
+    });
 
-  test('one that gives something else is refused and deleted, the current one stays', () async {
-    for (Float32List output in [
-      Float32List.fromList([0.5, -0.2, 1]),
-      Float32List.fromList([double.nan, 0, 0]),
-      Float32List(3),
-    ]) {
-      onCreate = (encoder) => encoder.output = (_) => output;
-      await expectLater(branch.importModel(download(importableTestBytes)), throwsImport(isUnknownFile: false));
-      expect([models.active, stored()], [same(testCoverSpec), isEmpty]);
-      expect(encoders.last.encoder.releases, 1);
-    }
-  });
-
-  test('so is one that can not be loaded, and an import again does not cost the working one', () async {
-    onCreate = (encoder) => encoder.onLoad = () => throw StateError('bad graph');
-    await expectLater(branch.importModel(download(importableTestBytes)), throwsStateError);
-    expect([models.active, stored()], [same(testCoverSpec), isEmpty]);
-
-    onCreate = (_) {};
-    await branch.importModel(download(importableTestBytes));
-    onCreate = (encoder) => encoder.onLoad = () => throw StateError('no memory');
-    await expectLater(branch.importModel(download(importableTestBytes)), throwsStateError);
-    expect([models.active, stored()], [same(importableTestSpec), ['imported.onnx']]);
-  });
-
-  test('a copy an app that was killed left behind does not count', () async {
-    imported().parent.createSync(recursive: true);
-    File('${imported().path}.part').writeAsStringSync('half');
-    expect(models.active, same(testCoverSpec));
-    await branch.importModel(download(importableTestBytes));
-    expect(stored(), ['imported.onnx']);
-  });
-
-  test('back to the built-in one', () async {
-    await branch.importModel(download(importableTestBytes));
-    await branch.selfTest();
-    await branch.useBuiltInModel();
-    expect([models.active, stored(), encoders.last.encoder.releases], [same(testCoverSpec), isEmpty, 1]);
-    await branch.selfTest();
-    expect((encoders.last.model, encoders.last.path), (testModelId, null));
-
-    /// Nothing to go back from
-    await branch.useBuiltInModel();
-    expect(models.active, same(testCoverSpec));
+    test('is tested on the CPU, whatever is chosen, and does not cost a working file', () async {
+      await branch.importModel(download(importableTestBytes));
+      recommendSetting.coverBackend.value = RecCoverBackend.nnapi;
+      recommendSetting.coverThreads.value = 4;
+      onCreate = (_, encoder) => encoder.onLoad = () => throw StateError('no memory');
+      await expectLater(branch.importModel(download(importableTestBytes)), throwsStateError);
+      expect(encoders.last.runtime, (backend: RecCoverBackend.cpu, threads: 4));
+      expect(stored(), ['imported.onnx']);
+    });
   });
 
   test('embeddings, scores and head of the other model do not count after a switch', () async {
@@ -166,6 +253,8 @@ void main() {
     expect(await branch.loadScores(), hasLength(300));
 
     await branch.importModel(download(importableTestBytes));
+    expect(await branch.loadScores(), hasLength(300));
+    await branch.useModel(importableTestSpec);
     RecCoverStats stats = await branch.loadStats();
     expect([stats.embeddedFavorites, stats.embeddedCandidates, stats.head], [0, 0, null]);
     expect(await branch.loadScores(), isEmpty);
@@ -179,7 +268,14 @@ void main() {
     expect([stats.embeddedFavorites, stats.embeddedCandidates, stats.head!.model, stats.head!.version], [100, 300, 'imported', 2]);
     expect(await branch.loadScores(), hasLength(300));
 
-    await branch.useBuiltInModel();
+    /// Another backend or number of threads changes none of that
+    await branch.selectBackend(RecCoverBackend.xnnpack);
+    recommendSetting.coverThreads.value = 4;
+    int count = encoders.length;
+    await run(600);
+    expect([await branch.loadScores(), encoders.length], [hasLength(300), count]);
+
+    await branch.useModel(testCoverSpec);
     expect([(await branch.loadStats()).head, await branch.loadScores()], [null, isEmpty]);
   });
 
@@ -187,14 +283,265 @@ void main() {
     RecommendService service = RecommendService(dao: dao, gate: FakeClock().gate(dao), coverBranch: branch, memberId: () => 1);
     await service.reloadState();
     await dao.setKv(RecKvKeys.coverLastError, 'x');
-    await expectLater(service.importCoverModel(download('?').path), throwsImport(isUnknownFile: true));
-    expect(await dao.getKv(RecKvKeys.coverLastError), 'x');
+    await expectLater(service.importCoverModel(download('?').path), throwsInstall(RecCoverInstallError.unknownFile));
 
     int rankings = 0;
     service.addListenerId(RecommendService.rankingId, () => rankings++);
     await service.importCoverModel(download(importableTestBytes).path);
+    expect([await dao.getKv(RecKvKeys.coverLastError), rankings], ['x', 0]);
+    expect(service.coverModels.map((entry) => entry.state), [RecCoverModelState.inUse, RecCoverModelState.installed, RecCoverModelState.notInstalled]);
+
+    await service.useCoverModel(importableTestSpec);
     expect([service.stats.covers.model, service.stats.covers.lastError, rankings], [same(importableTestSpec), null, 1]);
-    await service.useBuiltInCoverModel();
+    expect(service.coverModels.map((entry) => entry.state), [RecCoverModelState.installed, RecCoverModelState.inUse, RecCoverModelState.notInstalled]);
+    await service.deleteCoverModel(importableTestSpec);
     expect([service.stats.covers.model, rankings], [same(testCoverSpec), 2]);
+  });
+
+  group('backend', () {
+    const RecCoverBackend cpu = RecCoverBackend.cpu;
+    const RecCoverBackend xnnpack = RecCoverBackend.xnnpack;
+    const RecCoverBackend nnapi = RecCoverBackend.nnapi;
+    Future<({RecCoverBackend backend, RecCoverBackendProblem problem, bool isGivenUp})?> problem() async => (await branch.loadStats()).backendProblem;
+
+    /// What a crash leaves behind
+    Future<void> crash(RecCoverBackend backend) => dao.setKv(RecKvKeys.coverStarting, backend.name);
+
+    /// XNNPACK works, NNAPI computes nonsense
+    void breakNnapi() => onCreate = (runtime, encoder) {
+          if (runtime.backend == nnapi) {
+            encoder.output = (_) => Float32List.fromList([0, 1, 0]);
+          }
+        };
+
+    Future<void> addFavorites(int count) async {
+      await dao.upsertFavorites([for (int i = 0; i < count; i++) RecFavorite(gid: 10001 + i * 2, token: 't', seq: i)]);
+      await dao.upsertGalleries([for (int i = 0; i < count; i++) buildRecGallery(10001 + i * 2, thumb: 'https://ehgt.org/${10001 + i * 2}.webp')]);
+    }
+
+    Future<void> run() => branch.run(budget: 100, now: 1000, check: () {});
+
+    test('is only kept if the self-test passes with it', () async {
+      breakNnapi();
+      await expectLater(branch.selectBackend(nnapi), throwsInstall(RecCoverInstallError.selfTestFailed));
+      expect(recommendSetting.coverBackend.value, cpu);
+
+      recommendSetting.coverThreads.value = 4;
+      await branch.selectBackend(xnnpack);
+      expect(recommendSetting.coverBackend.value, xnnpack);
+      expect(encoders.last.runtime, (backend: xnnpack, threads: 4));
+      await expectLater(branch.selectBackend(nnapi), throwsInstall(RecCoverInstallError.selfTestFailed));
+      expect(recommendSetting.coverBackend.value, xnnpack);
+
+      onCreate = (runtime, encoder) => encoder.onLoad = () => throw RecCoverBackendUnavailableException(runtime.backend, 'x');
+      await expectLater(branch.selectBackend(nnapi), throwsA(isA<RecCoverBackendUnavailableException>()));
+      expect(recommendSetting.coverBackend.value, xnnpack);
+
+      /// Needs no test
+      int count = encoders.length;
+      await branch.selectBackend(cpu);
+      expect([recommendSetting.coverBackend.value, encoders.length], [cpu, count]);
+      expect(encoders.map((e) => e.encoder.releases), everyElement(1));
+    });
+
+    test('comparison', () async {
+      onCreate = (runtime, encoder) => encoder.onLoad = () => switch (runtime.backend) {
+            RecCoverBackend.cpu => null,
+            RecCoverBackend.xnnpack => throw const RecCoverBackendUnavailableException(xnnpack, 'not in this build'),
+            RecCoverBackend.nnapi => throw StateError('driver'),
+          };
+      recommendSetting.coverThreads.value = 4;
+      List<RecCoverBackendResult> results = await branch.compareBackends();
+      expect(results.map((result) => (result.backend, result.isAvailable, result.result == null)), [(cpu, true, false), (xnnpack, false, true), (nnapi, true, true)]);
+      expect(results.first.result!.cosine, closeTo(1, 1e-6));
+      expect([results[1].error, results[2].error], [contains('not in this build'), contains('driver')]);
+      expect(encoders.map((e) => e.runtime), [for (RecCoverBackend backend in RecCoverBackend.values) (backend: backend, threads: 4)]);
+      expect([recommendSetting.coverBackend.value, await problem()], [cpu, null]);
+    });
+
+    test('every test is recorded with its backend while it goes on', () async {
+      List<String?> recorded = [];
+      onCreate = (_, encoder) => encoder.onEmbed = () async => encoder.embeds == 5 ? recorded.add(await dao.getKv(RecKvKeys.coverStarting)) : null;
+      await branch.compareBackends();
+      await branch.selectBackend(nnapi);
+      await branch.selfTest();
+      await branch.importModel(download(importableTestBytes));
+      expect(recorded, ['cpu', 'xnnpack', 'nnapi', 'nnapi', 'nnapi', 'install']);
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+    });
+
+    test('after a crash it is the CPU at once, which does not count towards the pause', () async {
+      recommendSetting.coverBackend.value = nnapi;
+      await crash(nnapi);
+      await branch.noteUnfinishedStart();
+      expect([recommendSetting.coverBackend.value, await problem()], [cpu, (backend: nnapi, problem: RecCoverBackendProblem.crashed, isGivenUp: true)]);
+      expect([await dao.getKv(RecKvKeys.coverUnfinishedStarts), await dao.getKv(RecKvKeys.coverStarting)], [null, null]);
+
+      /// Not forgotten by a run that works, but by the next choice
+      await addFavorites(2);
+      await run();
+      expect(encoders.map((e) => e.runtime.backend), [cpu]);
+      expect(await problem(), isNotNull);
+      await branch.selectBackend(xnnpack);
+      expect(await problem(), isNull);
+    });
+
+    test('also if it crashed while it was only tried', () async {
+      await crash(xnnpack);
+      await branch.selfTest();
+      expect([recommendSetting.coverBackend.value, await problem()], [cpu, (backend: xnnpack, problem: RecCoverBackendProblem.crashed, isGivenUp: false)]);
+    });
+
+    test('a crash of another one during the comparison leaves the one in use alone', () async {
+      recommendSetting.coverBackend.value = xnnpack;
+      await crash(nnapi);
+      await branch.noteUnfinishedStart();
+      expect([recommendSetting.coverBackend.value, await problem()], [xnnpack, (backend: nnapi, problem: RecCoverBackendProblem.crashed, isGivenUp: false)]);
+      await crash(xnnpack);
+      await branch.noteUnfinishedStart();
+      expect([recommendSetting.coverBackend.value, await problem()], [cpu, (backend: xnnpack, problem: RecCoverBackendProblem.crashed, isGivenUp: true)]);
+    });
+
+    test('a crash while a model was tested to be installed has no consequences', () async {
+      recommendSetting.coverBackend.value = xnnpack;
+      for (int i = 0; i < 3; i++) {
+        await dao.setKv(RecKvKeys.coverStarting, 'install');
+        await branch.noteUnfinishedStart();
+      }
+      RecCoverStats stats = await branch.loadStats();
+      expect([stats.isPaused, stats.backendProblem, recommendSetting.coverBackend.value], [false, null, xnnpack]);
+      expect([await dao.getKv(RecKvKeys.coverStarting), await dao.getKv(RecKvKeys.coverUnfinishedStarts)], [null, null]);
+    });
+
+    test('everything it does in a run is recorded, but not the downloads', () async {
+      await addFavorites(3);
+      List<String> steps = [];
+      Future<void> note(String step) async => steps.add('$step ${await dao.getKv(RecKvKeys.coverStarting)}');
+      (branch.source as FakeCoverSource).onLoad = (_) => note('download');
+      onCreate = (_, encoder) => encoder
+        ..onLoad = (() => note('load'))
+        ..onEmbed = (() => note('embed'))
+        ..onRelease = (() => note('release'));
+      recommendSetting.coverBackend.value = nnapi;
+      await run();
+      expect(steps, [
+        'load nnapi', 'embed nnapi', // the reference picture
+        for (int i = 0; i < 3; i++) ...['download null', 'embed nnapi'],
+        'release nnapi',
+      ]);
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+
+      /// The CPU has proven itself with the first one
+      steps.clear();
+      recommendSetting.coverBackend.value = cpu;
+      await addFavorites(5);
+      await run();
+      expect(steps, ['load cpu', 'download null', 'embed cpu', 'download null', 'embed null', 'release null']);
+    });
+
+    test('the next model is not loaded before the previous one is freed', () async {
+      List<String> steps = [];
+      onCreate = (runtime, encoder) => encoder
+        ..onLoad = (() => steps.add('load ${runtime.backend.name}'))
+        ..onRelease = () async {
+          await Future.delayed(const Duration(milliseconds: 5));
+          steps.add('freed ${runtime.backend.name} ${await dao.getKv(RecKvKeys.coverStarting)}');
+        };
+      await branch.compareBackends();
+      expect(steps, ['load cpu', 'freed cpu null', 'load xnnpack', 'freed xnnpack xnnpack', 'load nnapi', 'freed nnapi nnapi']);
+
+      steps.clear();
+      await addFavorites(1);
+      recommendSetting.coverBackend.value = nnapi;
+      void Function(RecCoverRuntime, FakeCoverEncoder) noteSteps = onCreate;
+      onCreate = (runtime, encoder) {
+        noteSteps(runtime, encoder);
+        encoder.output = (nchw) => runtime.backend == nnapi ? Float32List.fromList([0, 1, 0]) : FakeCoverEncoder().output(nchw);
+      };
+      await run();
+      expect(steps, ['load nnapi', 'freed nnapi nnapi', 'load cpu', 'freed cpu null']);
+    });
+
+    test('forgetting crashes does not hide one that is still possible', () async {
+      await dao.setKvInt(RecKvKeys.coverUnfinishedStarts, 2);
+      List<String?> recorded = [];
+      onCreate = (_, encoder) => encoder.onLoad = () async {
+            await branch.forgetCrashes();
+            recorded.addAll([await dao.getKv(RecKvKeys.coverStarting), await dao.getKv(RecKvKeys.coverUnfinishedStarts)]);
+          };
+      recommendSetting.coverBackend.value = nnapi;
+      await branch.selfTest();
+      expect(recorded, ['nnapi', null]);
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+      await crash(nnapi);
+      await branch.forgetCrashes();
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+    });
+
+    test('crashes on the CPU are counted as before, also those of the previous version', () async {
+      await crash(cpu);
+      await branch.noteUnfinishedStart();
+      await dao.setKvInt(RecKvKeys.coverStarting, 1);
+      await branch.noteUnfinishedStart();
+      expect([await dao.getKvInt(RecKvKeys.coverUnfinishedStarts), await problem()], [2, null]);
+    });
+
+    test('the app start notes a crash and deletes partial files', () async {
+      recommendSetting.coverBackend.value = xnnpack;
+      await dao.setKvInt(RecKvKeys.memberId, 1);
+      await crash(xnnpack);
+      (await models.createPartialFile(importableTestSpec, isDownload: true)).writeAsStringSync('half');
+      RecommendService service =
+          RecommendService(dao: dao, gate: FakeClock().gate(dao), coverBranch: branch, memberId: () => 1, autoRefreshDelay: const Duration(days: 1));
+      await service.doAfterBeanReady();
+      expect([recommendSetting.coverBackend.value, service.stats.covers.backendProblem?.backend, stored()], [cpu, xnnpack, isEmpty]);
+      await service.setUseCovers(true);
+      expect(service.stats.covers.backendProblem, isNull);
+    });
+
+    test('a run proves it with the reference picture before it is used', () async {
+      await addFavorites(3);
+      recommendSetting.coverBackend.value = xnnpack;
+      await run();
+      expect(encoders.map((e) => (e.runtime.backend, e.encoder.embeds, e.encoder.releases)), [(xnnpack, 4, 1)]);
+      expect([(await branch.loadStats()).embeddedFavorites, recommendSetting.coverBackend.value], [3, xnnpack]);
+    });
+
+    test('and goes on with the CPU if it gives nonsense or fails', () async {
+      await addFavorites(3);
+      breakNnapi();
+      recommendSetting.coverBackend.value = nnapi;
+      await run();
+      expect(encoders.map((e) => (e.runtime.backend, e.encoder.embeds, e.encoder.releases)), [(nnapi, 1, 1), (cpu, 3, 1)]);
+      expect([(await branch.loadStats()).embeddedFavorites, recommendSetting.coverBackend.value], [3, cpu]);
+      expect(await problem(), (backend: nnapi, problem: RecCoverBackendProblem.failed, isGivenUp: true));
+
+      await addFavorites(4);
+      onCreate = (runtime, encoder) => encoder.onLoad = () => runtime.backend == xnnpack ? throw StateError('') : null;
+      recommendSetting.coverBackend.value = xnnpack;
+      await run();
+      expect([(await branch.loadStats()).embeddedFavorites, recommendSetting.coverBackend.value], [4, cpu]);
+    });
+
+    test('a missing model is not its fault', () async {
+      await addFavorites(3);
+      recommendSetting.coverBackend.value = xnnpack;
+      onCreate = (_, encoder) => encoder.onLoad = () => throw const RecCoverModelMissingException('x');
+      await expectLater(run(), throwsA(isA<RecCoverModelMissingException>()));
+      expect([recommendSetting.coverBackend.value, await problem(), encoders.length], [xnnpack, null, 1]);
+    });
+
+    test('a model that does not work with it is used on the CPU', () async {
+      await branch.importModel(download(importableTestBytes));
+      recommendSetting.coverBackend.value = xnnpack;
+      await branch.useModel(importableTestSpec);
+      expect(recommendSetting.coverBackend.value, xnnpack);
+
+      recommendSetting.coverBackend.value = nnapi;
+      breakNnapi();
+      await branch.useModel(testCoverSpec);
+      expect([models.active, recommendSetting.coverBackend.value], [same(testCoverSpec), cpu]);
+      expect(await problem(), (backend: nnapi, problem: RecCoverBackendProblem.failed, isGivenUp: true));
+    });
   });
 }

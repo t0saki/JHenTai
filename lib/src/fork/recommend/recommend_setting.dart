@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/service/jh_service.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -13,6 +14,7 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   static const List<int> retentionDaysOptions = [21, 30, 60];
   static const List<int> maxPagesPerRefreshOptions = [4, 8, 16];
   static const List<int> coversPerRefreshOptions = [150, 300, 600];
+  static const List<int> coverThreadsOptions = [2, 4];
 
   /// At app start, see [RecommendService.autoRefreshIfDue]
   RxBool autoRefresh = true.obs;
@@ -23,6 +25,11 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   /// Whether covers are looked at and count in the ranking
   RxBool useCovers = true.obs;
   RxInt coversPerRefresh = RecConstants.defaultCoversPerRefresh.obs;
+
+  /// [RecCoverModelSpec.id], null if none was ever chosen. See [RecCoverModelStore.active] for the one that is used.
+  RxnString coverModel = RxnString();
+  Rx<RecCoverBackend> coverBackend = RecCoverBackend.cpu.obs;
+  RxInt coverThreads = RecConstants.defaultCoverThreads.obs;
 
   @override
   ConfigEnum get configEnum => ConfigEnum.recommendSetting;
@@ -35,6 +42,8 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
     dynamic retentionDays = map['retentionDays'];
     dynamic maxPagesPerRefresh = map['maxPagesPerRefresh'];
     dynamic coversPerRefresh = map['coversPerRefresh'];
+    dynamic coverModel = map['coverModel'];
+    dynamic coverThreads = map['coverThreads'];
 
     autoRefresh.value = map['autoRefresh'] ?? autoRefresh.value;
     this.retentionDays.value = retentionDaysOptions.contains(retentionDays) ? retentionDays : this.retentionDays.value;
@@ -42,6 +51,9 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
     creatorBacklog.value = map['creatorBacklog'] ?? creatorBacklog.value;
     useCovers.value = map['useCovers'] ?? useCovers.value;
     this.coversPerRefresh.value = coversPerRefreshOptions.contains(coversPerRefresh) ? coversPerRefresh : this.coversPerRefresh.value;
+    this.coverModel.value = coverModel is String ? coverModel : this.coverModel.value;
+    coverBackend.value = RecCoverBackend.values.where((backend) => backend.name == map['coverBackend']).firstOrNull ?? coverBackend.value;
+    this.coverThreads.value = coverThreadsOptions.contains(coverThreads) ? coverThreads : this.coverThreads.value;
   }
 
   @override
@@ -53,6 +65,9 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
       'creatorBacklog': creatorBacklog.value,
       'useCovers': useCovers.value,
       'coversPerRefresh': coversPerRefresh.value,
+      'coverModel': coverModel.value,
+      'coverBackend': coverBackend.value.name,
+      'coverThreads': coverThreads.value,
     });
   }
 
@@ -95,6 +110,24 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   Future<void> saveCoversPerRefresh(int value) async {
     log.debug('saveCoversPerRefresh:$value');
     coversPerRefresh.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveCoverModel(String value) async {
+    log.debug('saveCoverModel:$value');
+    coverModel.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveCoverBackend(RecCoverBackend value) async {
+    log.debug('saveCoverBackend:$value');
+    coverBackend.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveCoverThreads(int value) async {
+    log.debug('saveCoverThreads:$value');
+    coverThreads.value = value;
     await saveBeanConfig();
   }
 }

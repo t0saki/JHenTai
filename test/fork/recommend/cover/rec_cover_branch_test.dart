@@ -18,6 +18,7 @@ const int day = RecConstants.secondsPerDay;
 
 void main() {
   setUpLog();
+  setUpCoverSettings();
 
   late RecDao dao;
   late FakeCoverSource source;
@@ -40,7 +41,7 @@ void main() {
       dao: dao,
       source: source,
       models: buildModelStore(),
-      createEncoder: (_, __) => encoder,
+      createEncoder: (_, __, ___) => encoder,
       decode: (bytes, size) => decode(bytes, size),
       train: (input) => train(input),
       loadAsset: loadTestAsset,

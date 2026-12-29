@@ -87,7 +87,7 @@ void main() {
         dao: dao,
         source: source,
         models: buildModelStore(),
-        createEncoder: (_, __) => encoder,
+        createEncoder: (_, __, ___) => encoder,
         decode: fakeDecodeCover,
         train: (input) async => trainCoverHead(input),
         loadAsset: loadTestAsset,

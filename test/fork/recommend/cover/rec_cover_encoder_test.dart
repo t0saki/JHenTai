@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_image.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
@@ -11,8 +12,10 @@ import 'package:jhentai/src/fork/recommend/cover/rec_cover_vector.dart';
 /// a directory of LD_LIBRARY_PATH.
 final bool _hasRuntime = Platform.environment['REC_COVER_ORT'] == '1';
 
-/// Path of the file of [importableCoverModel]
-final String? _importable = Platform.environment['REC_COVER_IMPORT'];
+/// A directory with the files of the models that aren't built in, as '<id>.onnx'
+final String? _models = Platform.environment['REC_COVER_MODELS'];
+
+const RecCoverRuntime _cpu = (backend: RecCoverBackend.cpu, threads: 2);
 
 Future<ByteData> _readFile(String path) async => ByteData.sublistView(await File(path).readAsBytes());
 
@@ -21,8 +24,8 @@ void main() {
 
   test('a missing model is reported as such, every time', () async {
     for (RecOrtCoverEncoder encoder in [
-      RecOrtCoverEncoder(builtInCoverModel, null, loadAsset: (_) => throw FlutterError('Unable to load asset')),
-      RecOrtCoverEncoder(importableCoverModel, File('/nowhere/model.onnx')),
+      RecOrtCoverEncoder(builtInCoverModel, null, _cpu, loadAsset: (_) => throw FlutterError('Unable to load asset')),
+      RecOrtCoverEncoder(mobileNetV4CoverModel, File('/nowhere/model.onnx'), _cpu),
     ]) {
       for (int i = 0; i < 2; i++) {
         await expectLater(encoder.load(), throwsA(isA<RecCoverModelMissingException>()));
@@ -34,7 +37,7 @@ void main() {
 
   test('a file that is no model, or a missing library, is an error and does not hang', () async {
     int loads = 0;
-    RecOrtCoverEncoder encoder = RecOrtCoverEncoder(builtInCoverModel, null, loadAsset: (_) async {
+    RecOrtCoverEncoder encoder = RecOrtCoverEncoder(builtInCoverModel, null, _cpu, loadAsset: (_) async {
       loads++;
       return ByteData(100);
     });
@@ -44,33 +47,71 @@ void main() {
     expect(loads, 2);
   });
 
-  Future<void> checkRealModel(RecCoverModelSpec spec, RecOrtCoverEncoder encoder) async {
-    RecCoverPixels pixels = await decodeCover(await File(spec.selfTestImageAsset).readAsBytes(), spec.inputSize);
-    Float32List input = coverToNchw(pixels, spec);
+  group('the real model', () {
+    for (RecCoverModelSpec spec in recCoverModels) {
+      RecOrtCoverEncoder build(RecCoverRuntime runtime, {bool? fixDimensions}) => RecOrtCoverEncoder(
+            spec,
+            spec.isBuiltIn ? null : File('$_models/${spec.id}.onnx'),
+            runtime,
+            fixDimensions: fixDimensions,
+            loadAsset: _readFile,
+          );
 
-    /// Both are answered, one after the other
-    List<Float32List> outputs = await Future.wait([encoder.embed(input), encoder.embed(input)]);
-    double cosine = cosineSimilarity(outputs.last, Float32List.sublistView(await _readFile(spec.selfTestVectorAsset)));
-    // ignore: avoid_print
-    print('${spec.id} on this host: cosine $cosine');
-    expect(outputs.first, outputs.last);
-    expect(cosine, greaterThan(0.9999));
+      test('${spec.id} gives the embedding of the offline reference', () async {
+        RecCoverPixels pixels = await decodeCover(await File(spec.selfTestImageAsset).readAsBytes(), spec.inputSize);
+        Float32List input = coverToNchw(pixels, spec);
+        Float32List expected = Float32List.sublistView(await _readFile(spec.selfTestVectorAsset));
 
-    /// An input of the wrong size is answered with an error, the model stays usable
-    await expectLater(encoder.embed(Float32List(10)), throwsA(isA<StateError>()));
-    expect(await encoder.embed(input), outputs.first);
+        RecOrtCoverEncoder encoder = build(_cpu);
 
-    /// Loaded again when needed
-    await encoder.release();
-    expect(await encoder.embed(input), outputs.first);
-    await encoder.release();
-  }
+        /// Both are answered, one after the other
+        List<Float32List> outputs = await Future.wait([encoder.embed(input), encoder.embed(input)]);
+        double cosine = cosineSimilarity(outputs.last, expected);
+        // ignore: avoid_print
+        print('${spec.id} on this host: cosine $cosine');
+        expect(outputs.first, outputs.last);
+        expect(cosine, greaterThan(0.9999));
 
-  test('the built-in model gives the embedding of the offline reference', () async {
-    await checkRealModel(builtInCoverModel, RecOrtCoverEncoder(builtInCoverModel, null, loadAsset: _readFile));
-  }, skip: _hasRuntime ? false : 'needs REC_COVER_ORT=1 and libonnxruntime');
+        /// The self-test would notice the wrong order of the colors
+        if (spec.isBgr) {
+          int plane = spec.inputSize * spec.inputSize;
+          Float32List swapped = Float32List.fromList([...input.sublist(2 * plane), ...input.sublist(plane, 2 * plane), ...input.sublist(0, plane)]);
+          expect(cosineSimilarity(await encoder.embed(swapped), expected), lessThan(0.99));
+        }
 
-  test('and so does the one to import', () async {
-    await checkRealModel(importableCoverModel, RecOrtCoverEncoder(importableCoverModel, File(_importable!)));
-  }, skip: _hasRuntime && _importable != null ? false : 'needs REC_COVER_ORT=1, libonnxruntime and REC_COVER_IMPORT');
+        /// An input of the wrong size is answered with an error, the model stays usable
+        await expectLater(encoder.embed(Float32List(10)), throwsA(isA<StateError>()));
+        expect(await encoder.embed(input), outputs.first);
+
+        /// Loaded again when needed
+        await encoder.release();
+        expect(await encoder.embed(input), outputs.first);
+        await encoder.release();
+
+        encoder = build((backend: RecCoverBackend.cpu, threads: 4));
+        expect(cosineSimilarity(await encoder.embed(input), expected), greaterThan(0.9999));
+        await encoder.release();
+
+        /// The way other backends get it. Known dimensions allow other optimizations, which the int8 model rounds differently with: 0.9993.
+        encoder = build(_cpu, fixDimensions: true);
+        expect(cosineSimilarity(await encoder.embed(input), expected), greaterThan(0.999));
+        await encoder.release();
+
+        /// Works or is reported as unavailable, depending on the library
+        for (RecCoverBackend backend in [RecCoverBackend.xnnpack, RecCoverBackend.nnapi]) {
+          encoder = build((backend: backend, threads: 2));
+          try {
+            double cosine = cosineSimilarity(await encoder.embed(input), expected);
+            // ignore: avoid_print
+            print('${spec.id} with ${backend.label}: cosine $cosine');
+            expect(cosine, greaterThan(0.99));
+          } on RecCoverBackendUnavailableException catch (e) {
+            // ignore: avoid_print
+            print('${spec.id}: $e');
+          }
+          await encoder.release();
+        }
+      }, skip: _hasRuntime && (spec.isBuiltIn || _models != null) ? false : 'needs REC_COVER_ORT=1, libonnxruntime and REC_COVER_MODELS');
+    }
+  });
 }
