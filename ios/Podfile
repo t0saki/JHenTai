@@ -1,5 +1,6 @@
 # Uncomment this line to define a global platform for your project
-platform :ios, '15.0'
+# 15.1: the lowest version the ONNX Runtime pod of the fork's cover model accepts
+platform :ios, '15.1'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -32,6 +33,13 @@ target 'Runner' do
   use_modular_headers!
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+
+  # ONNX Runtime of the fork's cover model: the pods the plugin asks for can't be downloaded any more, see fork/README.md
+  unless File.exist?(File.join(__dir__, 'fork', 'onnxruntime-c', 'onnxruntime.xcframework', 'Info.plist'))
+    raise 'ONNX Runtime is missing, run ios/fork/fetch_onnxruntime.sh first'
+  end
+  pod 'onnxruntime-c', :path => 'fork/onnxruntime-c'
+  pod 'onnxruntime-objc', :path => 'fork/onnxruntime-objc'
 end
 
 post_install do |installer|
@@ -39,9 +47,9 @@ post_install do |installer|
     flutter_additional_ios_build_settings(target)
     # Start of the permission_handler configuration
     target.build_configurations.each do |config|
-      # Xcode 27 only accepts deployment target >= 15.0
-      if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.0
-        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+      # Xcode 27 only accepts deployment target >= 15.0, the ONNX Runtime pod needs 15.1
+      if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.1
+        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
       end
       config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= [
         '$(inherited)',

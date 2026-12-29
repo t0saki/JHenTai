@@ -50,3 +50,8 @@ app.*.map.json
 
 # Fork: the cover model is too large for the repository
 /assets/fork/cover/*.onnx
+
+# ONNX Runtime for iOS, downloaded by ios/fork/fetch_onnxruntime.sh
+/ios/fork/onnxruntime-c/onnxruntime.xcframework/
+/ios/fork/onnxruntime-c/LICENSE
+/ios/fork/onnxruntime-c/.fetched
