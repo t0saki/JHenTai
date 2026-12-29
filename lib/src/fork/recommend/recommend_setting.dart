@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
@@ -16,6 +17,8 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   static const List<int> coversPerRefreshOptions = [150, 300, 600];
   static const List<int> coverThreadsOptions = [2, 4];
 
+  final List<RecCoverBackend> coverBackendOptions;
+
   /// At app start, see [RecommendService.autoRefreshIfDue]
   RxBool autoRefresh = true.obs;
   RxInt retentionDays = 30.obs;
@@ -30,6 +33,8 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   RxnString coverModel = RxnString();
   Rx<RecCoverBackend> coverBackend = RecCoverBackend.cpu.obs;
   RxInt coverThreads = RecConstants.defaultCoverThreads.obs;
+
+  RecommendSetting({String? operatingSystem}) : coverBackendOptions = RecCoverBackend.offeredOn(operatingSystem ?? Platform.operatingSystem);
 
   @override
   ConfigEnum get configEnum => ConfigEnum.recommendSetting;
@@ -52,7 +57,10 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
     useCovers.value = map['useCovers'] ?? useCovers.value;
     this.coversPerRefresh.value = coversPerRefreshOptions.contains(coversPerRefresh) ? coversPerRefresh : this.coversPerRefresh.value;
     this.coverModel.value = coverModel is String ? coverModel : this.coverModel.value;
-    coverBackend.value = RecCoverBackend.values.where((backend) => backend.name == map['coverBackend']).firstOrNull ?? coverBackend.value;
+    RecCoverBackend coverBackend = RecCoverBackend.values.where((backend) => backend.name == map['coverBackend']).firstOrNull ?? this.coverBackend.value;
+
+    /// One of another platform is the CPU here
+    this.coverBackend.value = coverBackendOptions.contains(coverBackend) ? coverBackend : RecCoverBackend.cpu;
     this.coverThreads.value = coverThreadsOptions.contains(coverThreads) ? coverThreads : this.coverThreads.value;
   }
 

@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fluttertoast/fluttertoast.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
@@ -8,6 +11,7 @@ import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
 import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_transfer.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/model/jh_layout.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -16,12 +20,13 @@ import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
+import 'package:jhentai/src/utils/toast_util.dart';
 
 import '../filter_test_util.dart';
 import 'rec_test_util.dart';
 
 /// Files can't be written in the fake time of widget tests
-class _SilentLog extends LogService {
+class SilentLog extends LogService {
   final List<Object> errors = [];
 
   @override
@@ -183,8 +188,12 @@ class FakeRecommendService extends RecommendService {
     }
   }
 
+  /// Whether the file was there whenever an import could have read it
+  final List<bool> pickedExisted = [];
+
   @override
   Future<RecCoverModelSpec> importCoverModel(String path) async {
+    pickedExisted.add(File(path).existsSync());
     await _change('importCoverModel($path)');
     return recCoverModels[1];
   }
@@ -213,11 +222,48 @@ class FakeRecommendService extends RecommendService {
   Future<List<RecCoverBackendResult>> compareCoverBackends() async => comparison;
 
   @override
+  RecTransferStep? transferStep;
+
+  @override
+  List<RecCoverModelSpec> exportableModels = [];
+  File exportedFile = File('/nowhere/export.zip');
+
+  /// Thrown by the export and the import
+  Object? transferError;
+
+  @override
+  Future<File> exportData({required bool withModels}) async {
+    calls.add('exportData($withModels)');
+    return transferError == null ? exportedFile : throw transferError!;
+  }
+
+  /// What the user is asked about
+  RecImportSummary? importSummary;
+
+  @override
+  Future<bool> importData(String path, {required Future<bool> Function(RecImportSummary summary) confirm}) async {
+    calls.add('importData($path)');
+    pickedExisted.add(File(path).existsSync());
+    if (transferError != null) {
+      throw transferError!;
+    }
+    bool isConfirmed = await confirm(importSummary!);
+    pickedExisted.add(File(path).existsSync());
+    calls.add('confirmed: $isConfirmed');
+    return isConfirmed;
+  }
+
+  @override
+  Future<void> noteSavedCopy(String name) async => calls.add('noteSavedCopy($name)');
+
+  @override
+  Future<void> forgetSavedCopy() async => calls.add('forgetSavedCopy');
+
+  @override
   Future<void> setUseCovers(bool value) async {
     calls.add('setUseCovers($value)');
     await recommendSetting.saveUseCovers(value);
   }
-
 }
 
 /// With 5 digits, which makes the tokens valid ones
@@ -245,7 +291,7 @@ FakeRecommendService Function() setUpRecommendUi() {
   LogService originalLog = log;
 
   setUp(() {
-    log = _SilentLog();
+    log = SilentLog();
     recommendService = service = FakeRecommendService();
     userSetting = UserSetting();
     userSetting.ipbMemberId.value = 1;
@@ -274,6 +320,22 @@ Future<void> pumpRecommendUi(WidgetTester tester, Widget page) async {
     ],
   ));
   await settle(tester);
+}
+
+/// Without this, messages are silently dropped. Afterwards call [takeToast] whenever there may be one: its timer must not outlive the test.
+void showToasts(WidgetTester tester) {
+  initToast(tester.element(find.byType(Scaffold).first));
+  addTearDown(() => FToast().context = null);
+}
+
+/// The message that is shown, null if there is none. It is gone afterwards.
+Future<String?> takeToast(WidgetTester tester) async {
+  Finder toast = find.byWidgetPredicate((widget) => '${widget.runtimeType}' == '_ToastStateFul');
+  Finder text = find.descendant(of: toast, matching: find.byType(Text));
+  String? message = text.evaluate().isEmpty ? null : tester.widget<Text>(text).data;
+  FToast().removeQueuedCustomToasts();
+  await tester.pump();
+  return message;
 }
 
 /// Loading animations never end, [WidgetTester.pumpAndSettle] would time out

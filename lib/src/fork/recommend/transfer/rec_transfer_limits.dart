@@ -1,0 +1,31 @@
+/// What an imported file may contain at most. Far more than real ones do: a limit is there so that a file can't make the app run out of memory,
+/// or block it for minutes. Sizes are in bytes.
+class RecTransferLimits {
+  /// Of the unpacked database
+  final int databaseSize;
+
+  /// In each table that has no other limit
+  final int rows;
+
+  /// A real model has ~60,000 features. All of them are in memory whenever the model is used.
+  final int weights;
+  final int featureSize;
+  final int featuresSize;
+
+  final int kvRows;
+
+  /// Of a single value of rec_kv, and of any other table
+  final int kvSize;
+  final int valueSize;
+
+  const RecTransferLimits({
+    this.databaseSize = 1 << 30,
+    this.rows = 2000000,
+    this.weights = 1000000,
+    this.featureSize = 4096,
+    this.featuresSize = 64 << 20,
+    this.kvRows = 1000,
+    this.kvSize = 1 << 20,
+    this.valueSize = 1 << 16,
+  });
+}

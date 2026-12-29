@@ -5,6 +5,7 @@ import 'package:jhentai/src/fork/recommend/page/recommend_empty_view.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_page.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_page_logic.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
+import 'package:jhentai/src/fork/recommend/rec_feed_config.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -206,6 +207,16 @@ void main() {
       await tester.tap(find.textContaining('点击重试'));
       await settle(tester);
       expect(service.calls, contains('refresh(true)'));
+    });
+
+    testWidgets('a feed that was replaced by an import is shown', (tester) async {
+      service.setUpSynced(3);
+      await pumpPage(tester);
+      expect(logic().state.searchConfig.keyword, r'language:chinese$');
+      await RecFeedConfig.write(SearchConfig(keyword: 'imported', includeManga: false));
+      service.update([RecommendService.resetId]);
+      await settle(tester);
+      expect([logic().state.searchConfig.keyword, logic().state.searchConfig.includeManga], ['imported', false]);
     });
 
     testWidgets('an edited feed is saved, then crawled', (tester) async {

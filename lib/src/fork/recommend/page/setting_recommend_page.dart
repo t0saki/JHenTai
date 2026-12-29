@@ -5,6 +5,7 @@ import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_service_builder.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_taste_dialog.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_transfer.dart';
 import 'package:jhentai/src/fork/recommend/page/setting_recommend_covers.dart';
 import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
@@ -155,7 +156,7 @@ class SettingRecommendPage extends StatelessWidget {
   }
 
   List<Widget> _buildActions(BuildContext context, RecommendService service) {
-    bool isIdle = !service.isRunning;
+    bool isIdle = !service.isRunning && service.transferStep == null;
     return [
       ListTile(
         title: Text('recommendRefreshNow'.tr),
@@ -181,8 +182,10 @@ class SettingRecommendPage extends StatelessWidget {
         trailing: const Icon(Icons.keyboard_arrow_right),
         onTap: () => _showTaste(service),
       ),
+      RecommendTransfer(service: service),
       ListTile(
         title: Text('recommendClear'.tr, style: TextStyle(color: UIConfig.alertColor(context))),
+        enabled: service.transferStep == null,
         onTap: () => _clear(service),
       ),
     ];

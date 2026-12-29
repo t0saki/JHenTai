@@ -98,16 +98,20 @@ void main() {
         await encoder.release();
 
         /// Works or is reported as unavailable, depending on the library
-        for (RecCoverBackend backend in [RecCoverBackend.xnnpack, RecCoverBackend.nnapi]) {
+        for (RecCoverBackend backend in RecCoverBackend.values.where((backend) => backend != RecCoverBackend.cpu)) {
           encoder = build((backend: backend, threads: 2));
           try {
             double cosine = cosineSimilarity(await encoder.embed(input), expected);
+
+            /// Only Apple devices have it
+            expect(backend, isNot(anyOf(RecCoverBackend.coreMlProgram, RecCoverBackend.coreMlNeuralNetwork)));
             // ignore: avoid_print
             print('${spec.id} with ${backend.label}: cosine $cosine');
             expect(cosine, greaterThan(0.99));
           } on RecCoverBackendUnavailableException catch (e) {
             // ignore: avoid_print
             print('${spec.id}: $e');
+            expect(e.backend, backend);
           }
           await encoder.release();
         }

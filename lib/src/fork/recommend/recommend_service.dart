@@ -5,8 +5,8 @@ import 'dart:math' as math;
 
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState;
 import 'package:get/get.dart';
-import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_fusion.dart';
@@ -16,6 +16,7 @@ import 'package:jhentai/src/fork/recommend/rec_constants.dart';
 import 'package:jhentai/src/fork/recommend/rec_dao.dart';
 import 'package:jhentai/src/fork/recommend/rec_favorite_sync.dart';
 import 'package:jhentai/src/fork/recommend/rec_features.dart';
+import 'package:jhentai/src/fork/recommend/rec_feed_config.dart';
 import 'package:jhentai/src/fork/recommend/rec_feed_crawl.dart';
 import 'package:jhentai/src/fork/recommend/rec_gallery_convert.dart';
 import 'package:jhentai/src/fork/recommend/rec_item.dart';
@@ -26,6 +27,7 @@ import 'package:jhentai/src/fork/recommend/rec_site_api.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
 import 'package:jhentai/src/fork/recommend/rec_training_set.dart';
 import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_transfer.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/network/eh_request.dart';
@@ -122,6 +124,8 @@ enum RecCoverDownloadStep {
 /// [progress] is null after [RecCoverDownloadStep.downloading]
 typedef RecCoverModelDownload = ({RecCoverModelSpec model, RecCoverDownloadStep step, RecSyncProgress? progress});
 
+enum RecTransferStep { exporting, importing }
+
 typedef RecTrainer = Future<TrainingOutput> Function(TrainingInput input);
 
 /// Runs the recommender: decides when to sync, train and score, and answers what the pages ask.
@@ -129,7 +133,7 @@ typedef RecTrainer = Future<TrainingOutput> Function(TrainingInput input);
 /// Everything that takes long or changes the data as a whole is a run, there is at most one at a time. Everything belongs to one account:
 /// methods wait until the data of another one is wiped.
 class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
-  /// [phase], [progress], [isRunning], [lastError], [cooldownUntil]
+  /// [phase], [progress], [isRunning], [lastError], [cooldownUntil], [transferStep]
   static const String statusId = 'recommendStatusId';
 
   /// [stats], [modelMeta]
@@ -144,8 +148,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   /// What was built from [buildRanking] before is obsolete: other account, other feed, or everything was deleted
   static const String resetId = 'recommendResetId';
 
-  /// Sub key of [ConfigEnum.searchConfig], under which the page finds the feed as well
-  static const String feedConfigKey = 'RecommendPageLogic';
+  static const String feedConfigKey = RecFeedConfig.key;
 
   static const int _rankingChunk = 500;
 
@@ -157,10 +160,13 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   final RecMetadataSync _metadataSync;
   final RecFeedCrawl _feedCrawl;
   final RecCoverBranch _coverBranch;
+  late final RecTransfer _transfer;
   final int? Function() _memberId;
   final Future<Uint8List> Function() _loadBackground;
   final RecTrainer _train;
   final Duration _autoRefreshDelay;
+  final String _operatingSystem;
+  final Stream<AppLifecycleState> _lifecycle;
 
   RecPhase _phase = RecPhase.idle;
   RecSyncProgress? _progress;
@@ -182,6 +188,19 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   RecCoverModelDownload? _coverDownload;
   RecCancelToken? _coverDownloadToken;
+
+  /// Only known on iOS, see [_onLifecycleChanged]
+  bool _isInBackground = false;
+
+  RecTransferStep? _transferStep;
+
+  /// Ends with the import under way, null without one
+  Future<void>? _import;
+
+  Future<void>? _finishing;
+
+  /// Ends with the changes of the feed that have begun
+  Future<void> _feedChange = Future.value();
 
   /// The account the current run works for
   int? _runMember;
@@ -207,10 +226,13 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     RecMetadataSync? metadataSync,
     RecFeedCrawl? feedCrawl,
     RecCoverBranch? coverBranch,
+    RecTransfer? transfer,
     int? Function()? memberId,
     Future<Uint8List> Function()? loadBackground,
     RecTrainer? train,
     Duration autoRefreshDelay = const Duration(seconds: 20),
+    String? operatingSystem,
+    Stream<AppLifecycleState>? lifecycle,
   })  : _dao = dao ?? recDao,
         _gate = gate ?? recRequestGate,
         _favoriteSync = favoriteSync ?? recFavoriteSync,
@@ -220,7 +242,22 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         _memberId = memberId ?? (() => userSetting.ipbMemberId.value),
         _loadBackground = loadBackground ?? loadBackgroundGz,
         _train = train ?? trainModelInIsolate,
-        _autoRefreshDelay = autoRefreshDelay;
+        _autoRefreshDelay = autoRefreshDelay,
+        _operatingSystem = operatingSystem ?? Platform.operatingSystem,
+        _lifecycle = lifecycle ?? _appLifecycle() {
+    _transfer = transfer ?? RecTransfer(dao: _dao, coverBranch: _coverBranch);
+  }
+
+  /// Listens to the app only while someone listens to it
+  static Stream<AppLifecycleState> _appLifecycle() {
+    late AppLifecycleListener listener;
+    late StreamController<AppLifecycleState> controller;
+    controller = StreamController(
+      onListen: () => listener = AppLifecycleListener(onStateChange: controller.add),
+      onCancel: () => listener.dispose(),
+    );
+    return controller.stream;
+  }
 
   /// Never stays at [RecPhase.coolingDown] after the cooldown
   RecPhase get phase => _phase == RecPhase.coolingDown && cooldownUntil == null ? RecPhase.idle : _phase;
@@ -241,10 +278,13 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   RecStats get stats => _stats;
 
+  /// Null if nothing is exported or imported
+  RecTransferStep? get transferStep => _transferStep;
+
   /// Null while there is no model
   RecModelMeta? get modelMeta => _modelMeta;
 
-  static SearchConfig defaultFeed() => SearchConfig(keyword: r'language:chinese$');
+  static SearchConfig defaultFeed() => RecFeedConfig.defaultFeed();
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies..addAll([localConfigService, userSetting, recommendSetting, ehRequest]);
@@ -255,6 +295,39 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
     /// listen to login and logout
     ever(userSetting.ipbMemberId, (_) => onAccountChanged());
+
+    if (_operatingSystem == 'ios') {
+      _lifecycle.listen(_onLifecycleChanged);
+    }
+
+    /// Not after the start: the pages read the feed as soon as they are there
+    int? member = _memberId();
+    if (member == null || await _dao.getKvInt(RecKvKeys.memberId) == member) {
+      await _transfer.finishImport();
+    }
+  }
+
+  /// See [RecTransfer.finishImport], usually there is nothing to do. Never two at a time: the later one could write the feed of the import over a
+  /// newer one.
+  Future<void> _finishImport() {
+    return _finishing ??= () async {
+      if (await _transfer.finishImport()) {
+        update([rankingId, resetId, coverModelsId]);
+      }
+    }()
+        .whenComplete(() => _finishing = null);
+  }
+
+  /// iOS suspends an app soon after it left the foreground, and often ends it while it is suspended. If the cover model is in use then, the next
+  /// start takes that for a crash. So the covers end after the one at hand, and the next refresh goes on with the rest. That may take too long,
+  /// and other uses of the model don't end, so nothing is recorded meanwhile.
+  void _onLifecycleChanged(AppLifecycleState state) {
+    /// The app is also about to end when it is detached
+    _isInBackground = state == AppLifecycleState.paused || state == AppLifecycleState.detached;
+    if (_isInBackground) {
+      _coverCancelToken?.cancel();
+    }
+    _coverBranch.setSuspended(_isInBackground).catchError((Object e, StackTrace s) => log.error('Suspend the record of the cover model failed', e, s));
   }
 
   @override
@@ -266,6 +339,12 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
       await _coverBranch.models.deletePartialFiles();
     } catch (e, s) {
       log.error('Clean up the covers failed', e, s);
+    }
+    await _transfer.deleteLeftovers();
+    try {
+      await _transfer.deleteSavedCopy();
+    } catch (e, s) {
+      log.error('Delete the copy of a saved export failed', RecTransfer.describeSafely(e), s);
     }
     await _loadState();
   }
@@ -434,6 +513,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
               try {
                 _Run run = _Run(token, () => _memberId() == member);
                 run.check();
+                await _finishImport();
                 return await body(run);
               } finally {
                 _runMember = null;
@@ -629,9 +709,9 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   /// Only the end of the whole run gets out of here: without the covers everything works as if they were switched off.
   ///
   /// Switching them off ends this quietly, and so does a new feed, which must not wait for minutes. What is left of the budget is for the
-  /// next round then.
+  /// next round then. On iOS the background ends it as well.
   Future<void> _processCovers(_Run run) async {
-    if (recommendSetting.useCovers.isFalse) {
+    if (recommendSetting.useCovers.isFalse || _isInBackground) {
       return;
     }
 
@@ -646,7 +726,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         check: () {
           run.check();
           if (token.isCancelled || recommendSetting.useCovers.isFalse || run.feedGeneration != _feedGeneration) {
-            throw const RecSyncException(RecStopReason.cancelled, 'The covers were switched off or the feed was changed');
+            throw const RecSyncException(RecStopReason.cancelled, 'The covers were switched off, the feed was changed or the app left the foreground');
           }
         },
         cancelToken: token,
@@ -708,27 +788,27 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   // ---------------------------------------------------------------- feed
 
   /// The saved search new galleries are taken from
-  Future<SearchConfig> loadFeed() async {
-    String? configString = await localConfigService.read(configKey: ConfigEnum.searchConfig, subConfigKey: feedConfigKey);
-    if (configString == null) {
-      return defaultFeed();
-    }
-    try {
-      SearchConfig feed = SearchConfig.fromJson(jsonDecode(configString));
-
-      /// The filter dialog offers other lists as well, but only this one shows new uploads
-      return feed.copyWith(searchType: SearchType.gallery);
-    } catch (e, s) {
-      log.error('Saved feed is damaged, use the default one', e, s);
-      return defaultFeed();
-    }
-  }
+  Future<SearchConfig> loadFeed() => RecFeedConfig.load();
 
   /// Saves an edited feed and drops what belongs to the previous one. Then call [refresh]: a run under way starts over with the new feed.
   /// Returns false if it asks the site for the same as before.
-  Future<bool> changeFeed(SearchConfig feed) async {
+  ///
+  /// Waits for the end of an import, which replaces the feed as well: otherwise the data of one feed and the other feed could end up together.
+  Future<bool> changeFeed(SearchConfig feed) {
+    /// Only for one that has begun before: a later one waits for this
+    Future<void>? import = _import;
+    Future<bool> result = _feedChange.then((_) async {
+      await import;
+      return await _changeFeed(feed);
+    });
+    _feedChange = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  Future<bool> _changeFeed(SearchConfig feed) async {
+    await _finishImport();
     String previous = RecFeedCrawl.signatureOf(await loadFeed());
-    await localConfigService.write(configKey: ConfigEnum.searchConfig, subConfigKey: feedConfigKey, value: jsonEncode(feed));
+    await RecFeedConfig.write(feed);
     SearchConfig current = await loadFeed();
     if (RecFeedCrawl.signatureOf(current) == previous) {
       return false;
@@ -922,6 +1002,103 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     return result;
   }
 
+  // ---------------------------------------------------------------- export and import
+
+  /// The cover models an export can contain, besides the built-in one, which it never does
+  List<RecCoverModelSpec> get exportableModels => _transfer.installedModels;
+
+  /// Writes the data, the settings and with [withModels] the installed cover models to a temporary file, which is deleted by the next export or app
+  /// start. May go on during a run. Throws nothing but a [RecTransferException].
+  Future<File> exportData({required bool withModels}) {
+    return _runTransfer(RecTransferStep.exporting, (_) => _transfer.export(withModels: withModels, now: _gate.now()));
+  }
+
+  /// Replaces the data and the settings by those in the file at [path], if it can be used as a whole and [confirm] returns true. Otherwise nothing
+  /// changes. Returns whether it did. Waits for the end of a run. Throws nothing but a [RecTransferException].
+  Future<bool> importData(String path, {required Future<bool> Function(RecImportSummary summary) confirm}) async {
+    if (_transferStep != null) {
+      throw const RecTransferException(RecTransferError.busy);
+    }
+
+    /// Later ones wait for the import
+    Future<void> feedChange = _feedChange;
+    Completer<void> end = Completer();
+    _import = end.future;
+    try {
+      return await _importData(path, confirm, feedChange);
+    } finally {
+      _import = null;
+      end.complete();
+    }
+  }
+
+  Future<bool> _importData(String path, Future<bool> Function(RecImportSummary summary) confirm, Future<void> feedChange) {
+    return _runTransfer(RecTransferStep.importing, (member) async {
+      await feedChange;
+
+      /// Starts the models in the file
+      RecImport import = await _exclusively(() => _transfer.check(File(path), member: member));
+      try {
+        if (!await confirm(import.summary)) {
+          return false;
+        }
+        await _exclusively(() async {
+          if (_memberId() != member) {
+            throw const RecTransferException(RecTransferError.otherAccount, detail: 'logged out meanwhile');
+          }
+          await _transfer.apply(import, member: member);
+          _forgetData(member);
+        });
+      } finally {
+        await _transfer.discard(import);
+      }
+      log.info('Imported the data of the recommender');
+      try {
+        await _loadState();
+      } catch (e, s) {
+        log.error('Read the state of the recommender failed', e, s);
+      }
+      update([rankingId, resetId, coverModelsId]);
+      return true;
+    });
+  }
+
+  /// See [RecTransfer.noteSavedCopy]. Never throws, saving works without it.
+  Future<void> noteSavedCopy(String name) => _tryTransfer('Note the copy of a saved export', () => _transfer.noteSavedCopy(name));
+
+  Future<void> forgetSavedCopy() => _tryTransfer('Forget the copy of a saved export', _transfer.forgetSavedCopy);
+
+  static Future<void> _tryTransfer(String what, Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (e, s) {
+      log.error('$what failed', RecTransfer.describeSafely(e), s);
+    }
+  }
+
+  Future<T> _runTransfer<T>(RecTransferStep step, Future<T> Function(int member) action) async {
+    if (_transferStep != null) {
+      throw const RecTransferException(RecTransferError.busy);
+    }
+    _transferStep = step;
+    update([statusId]);
+    try {
+      int? member = await _ensureAccount();
+      if (member == null) {
+        throw const RecTransferException(RecTransferError.notLoggedIn);
+      }
+      await _finishImport();
+      return await action(member);
+    } on RecTransferException {
+      rethrow;
+    } catch (e, s) {
+      Error.throwWithStackTrace(RecTransferException(RecTransferError.other, detail: RecTransfer.describeSafely(e)), s);
+    } finally {
+      _transferStep = null;
+      update([statusId]);
+    }
+  }
+
   /// Why a gallery is where it is. Null without a model, or if the gallery isn't known with its tags.
   Future<RecExplanation?> explain(int gid) async {
     if (await _ensureAccount() == null) {
@@ -1080,6 +1257,11 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     });
 
     /// If nobody is logged in, the data belongs to no account: the next login has to store its own
+    _forgetData(member);
+  }
+
+  /// What was read before belongs to other data now. That of now is the one of [member].
+  void _forgetData(int? member) {
     _preparedMember = member;
     _dataEpoch++;
     _model = null;

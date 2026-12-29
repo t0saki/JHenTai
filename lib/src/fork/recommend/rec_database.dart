@@ -4,6 +4,7 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:path/path.dart';
+import 'package:sqlite3/sqlite3.dart' show Database, Row;
 import 'package:sqlite3_flutter_libs/sqlite3_flutter_libs.dart';
 
 /// The recommender's own SQLite file, so that upstream's database and its schema version stay untouched.
@@ -16,7 +17,11 @@ class RecDatabase extends GeneratedDatabase {
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => currentVersion;
+
+  static const int currentVersion = 2;
+
+  static const List<String> tables = ['rec_gallery', 'rec_favorite', 'rec_candidate', 'rec_weight', 'rec_kv', 'rec_hh', 'rec_cover'];
 
   @override
   MigrationStrategy get migration {
@@ -33,6 +38,52 @@ class RecDatabase extends GeneratedDatabase {
     for (String statement in _schema) {
       await customStatement(statement);
     }
+  }
+
+  static final RegExp _definition = RegExp(r'CREATE (TABLE|INDEX) IF NOT EXISTS (\w+)');
+
+  /// Constraints and generated columns are expressions, which may take as long as they like whenever SQLite checks or reads the table
+  static final RegExp _expression = RegExp(r'\b(CHECK|GENERATED|AS)\b', caseSensitive: false);
+
+  /// Throws a [StateError] if there is anything in [database] that no version of this app has created: other tables and indexes, triggers,
+  /// views, virtual tables. Some may be missing, those of a newer version.
+  ///
+  /// How the known ones are defined isn't compared: their rows are copied into tables of this app before anything relies on that. They only must
+  /// not contain expressions.
+  static void _checkSchema(Database database) {
+    Map<String, String> known = {
+      for (String statement in _schema)
+        if (_definition.firstMatch(statement) case RegExpMatch match) match.group(2)!: match.group(1)!.toLowerCase(),
+    };
+
+    /// It could not be attached to the database of the app
+    if (database.select('PRAGMA encoding').single.values.single != 'UTF-8') {
+      throw StateError('The database has another encoding');
+    }
+    for (Row row in database.select('SELECT type, name, tbl_name, sql FROM sqlite_master')) {
+      String type = row['type'] as String;
+      String name = row['name'] as String;
+      String? sql = row['sql'] as String?;
+
+      /// Made by SQLite itself for a primary key that is a text
+      if (type == 'index' && sql == null && name.startsWith('sqlite_autoindex_') && tables.contains(row['tbl_name'])) {
+        continue;
+      }
+      bool isExpected = sql != null &&
+          known[name] == type &&
+          (type == 'table' ? sql.startsWith('CREATE TABLE ') && !_expression.hasMatch(sql) : _isPlainIndex(database, name, table: '${row['tbl_name']}'));
+      if (!isExpected) {
+        throw StateError('The database contains something unknown');
+      }
+    }
+  }
+
+  /// Whether it only consists of columns of [table], for all rows
+  static bool _isPlainIndex(Database database, String name, {required String table}) {
+    /// A column number of -2 is an expression, -1 the row itself
+    return tables.contains(table) &&
+        database.select('SELECT partial FROM pragma_index_list(?) WHERE name = ?', [table, name]).single['partial'] == 0 &&
+        database.select('SELECT cid FROM pragma_index_xinfo(?)', [name]).every((row) => row['cid'] as int >= -1);
   }
 
   static const List<String> _schema = [
@@ -89,6 +140,17 @@ class RecDatabase extends GeneratedDatabase {
 
 /// In the directory of the app's main database
 File recDatabaseFile() => File(join(pathService.getVisibleDir().path, 'fork_recommend.sqlite'));
+
+/// Opens a database that came from elsewhere, or one that such a database is going to be attached to, and trusts nothing in it
+QueryExecutor openForeignRecDatabase(File file, {IsolateSetup? isolateSetup}) =>
+    NativeDatabase.createInBackground(file, setup: _prepareForeign, isolateSetup: isolateSetup);
+
+/// Before anything else happens with the database, the migration included
+void _prepareForeign(Database database) {
+  database.execute('PRAGMA trusted_schema = OFF');
+  database.execute('PRAGMA cell_size_check = ON');
+  RecDatabase._checkSchema(database);
+}
 
 /// Opens the file on first use, SQLite runs in a background isolate
 QueryExecutor openRecDatabase() {

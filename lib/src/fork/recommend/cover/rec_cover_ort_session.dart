@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:onnxruntime_v2/onnxruntime_v2.dart';
 
@@ -14,7 +15,7 @@ import 'package:onnxruntime_v2/src/bindings/onnxruntime_bindings_generated.dart'
 /// Creates a session on [runtime] for the model in [bytes] or in the file at [path].
 ///
 /// Written with the bindings of the package because its own options can't fix [openDimensions]. XNNPACK and NNAPI only take over nodes whose
-/// sizes are known in advance: without that, everything would silently stay on the CPU.
+/// sizes are known in advance: without that, everything would silently stay on the CPU. Core ML is slower without.
 ///
 /// The CPU provider isn't appended, it is always the last one. Throws a [RecCoverBackendUnavailableException] if the backend can't be
 /// appended, and any other error if the model can't be loaded.
@@ -57,29 +58,59 @@ OrtSession openOrtSession({ByteData? bytes, String? path, required RecCoverRunti
 }
 
 void _appendBackend(bg.OrtApi api, ffi.Pointer<bg.OrtSessionOptions> options, RecCoverRuntime runtime, Arena arena) {
-  switch (runtime.backend) {
-    case RecCoverBackend.cpu:
-      break;
-    case RecCoverBackend.xnnpack:
-      ffi.Pointer<ffi.Pointer<ffi.Char>> keys = arena();
-      ffi.Pointer<ffi.Pointer<ffi.Char>> values = arena();
-      keys.value = _toNative('intra_op_num_threads', arena);
-      values.value = _toNative('${runtime.threads}', arena);
-      _check(
-        api.SessionOptionsAppendExecutionProvider.asFunction<
-            bg.OrtStatusPtr Function(
-              ffi.Pointer<bg.OrtSessionOptions>,
-              ffi.Pointer<ffi.Char>,
-              ffi.Pointer<ffi.Pointer<ffi.Char>>,
-              ffi.Pointer<ffi.Pointer<ffi.Char>>,
-              int,
-            )>()(options, _toNative('XNNPACK', arena), keys, values, 1),
-      );
-    case RecCoverBackend.nnapi:
-
-      /// Without its own implementation for the CPU, which is slower than the one of ONNX Runtime
-      _check(onnxRuntimeBinding.OrtSessionOptionsAppendExecutionProvider_Nnapi(options, NnapiFlags.cpuDisabled.value));
+  OrtProvider? provider = ortProviderOf(runtime);
+  if (provider == null) {
+    return;
   }
+  if (runtime.backend == RecCoverBackend.nnapi) {
+    /// Without its own implementation for the CPU, which is slower than the one of ONNX Runtime
+    _check(onnxRuntimeBinding.OrtSessionOptionsAppendExecutionProvider_Nnapi(options, NnapiFlags.cpuDisabled.value));
+  } else {
+    _appendProvider(api, options, provider.name, provider.options, arena);
+  }
+}
+
+typedef OrtProvider = ({String name, Map<String, String> options});
+
+/// The names ONNX Runtime knows for a backend and its options. Null for the CPU, which is always there. NNAPI has no options but flags, and a
+/// function of its own that takes them.
+@visibleForTesting
+OrtProvider? ortProviderOf(RecCoverRuntime runtime) {
+  return switch (runtime.backend) {
+    RecCoverBackend.cpu => null,
+    RecCoverBackend.xnnpack => (name: 'XNNPACK', options: {'intra_op_num_threads': '${runtime.threads}'}),
+    RecCoverBackend.nnapi => (name: 'NNAPI', options: const {}),
+    RecCoverBackend.coreMlProgram => (name: 'CoreML', options: const {'ModelFormat': 'MLProgram', 'MLComputeUnits': 'ALL'}),
+    RecCoverBackend.coreMlNeuralNetwork => (name: 'CoreML', options: const {'ModelFormat': 'NeuralNetwork', 'MLComputeUnits': 'ALL'}),
+  };
+}
+
+/// By a function of the API, not by an exported symbol of the provider: those can't be relied on where the library is linked statically
+void _appendProvider(
+  bg.OrtApi api,
+  ffi.Pointer<bg.OrtSessionOptions> options,
+  String name,
+  Map<String, String> providerOptions,
+  Arena arena,
+) {
+  ffi.Pointer<ffi.Pointer<ffi.Char>> keys = arena(providerOptions.length);
+  ffi.Pointer<ffi.Pointer<ffi.Char>> values = arena(providerOptions.length);
+  int count = 0;
+  for (MapEntry<String, String> option in providerOptions.entries) {
+    keys[count] = _toNative(option.key, arena);
+    values[count] = _toNative(option.value, arena);
+    count++;
+  }
+  _check(
+    api.SessionOptionsAppendExecutionProvider.asFunction<
+        bg.OrtStatusPtr Function(
+          ffi.Pointer<bg.OrtSessionOptions>,
+          ffi.Pointer<ffi.Char>,
+          ffi.Pointer<ffi.Pointer<ffi.Char>>,
+          ffi.Pointer<ffi.Pointer<ffi.Char>>,
+          int,
+        )>()(options, _toNative(name, arena), keys, values, count),
+  );
 }
 
 ffi.Pointer<bg.OrtSession> _createSession(

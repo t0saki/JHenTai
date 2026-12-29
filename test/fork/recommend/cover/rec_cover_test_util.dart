@@ -101,11 +101,11 @@ const RecCoverModelSpec otherTestSpec = RecCoverModelSpec(
   selfTestVectorAsset: 'vector',
 );
 
-/// Default settings for every test, which are saved in memory only
+/// Default settings for every test, which are saved in memory only. Those of Android, whose backends can be told apart best.
 void setUpCoverSettings() {
   setUpWithoutDatabase();
   RecommendSetting original = recommendSetting;
-  setUp(() => recommendSetting = RecommendSetting());
+  setUp(() => recommendSetting = RecommendSetting(operatingSystem: 'android'));
   tearDown(() => recommendSetting = original);
 }
 

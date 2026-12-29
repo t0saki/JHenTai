@@ -5,6 +5,7 @@ import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_cover_text.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_cover_token_dialog.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_picked_file.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_service_builder.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
 import 'package:jhentai/src/fork/recommend/rec_sync_common.dart';
@@ -31,6 +32,9 @@ class RecommendCoverModels extends StatefulWidget {
 class _RecommendCoverModelsState extends State<RecommendCoverModels> {
   /// What went wrong last, and with which model
   ({String model, String text})? _error;
+
+  /// The picker of iOS can't be opened twice, and nothing keeps the user from tapping again before it is there
+  bool _isPicking = false;
 
   @override
   Widget build(BuildContext context) {
@@ -122,13 +126,19 @@ class _RecommendCoverModelsState extends State<RecommendCoverModels> {
 
   /// Any model may be in the file, not only [model]
   Future<void> _import(RecommendService service, RecCoverModelSpec model) async {
+    if (_isPicking) {
+      return;
+    }
+    _isPicking = true;
+    String? path;
     try {
       /// Android knows no type for this extension, so there is no filter
       FilePickerResult? result = await FilePicker.platform.pickFiles(allowCompression: false, compressionQuality: 0);
-      String? path = result?.files.single.path;
+      path = result?.files.single.path;
       if (path != null) {
+        String picked = path;
         await _run(model, () async {
-          RecCoverModelSpec imported = await service.importCoverModel(path);
+          RecCoverModelSpec imported = await service.importCoverModel(picked);
           log.info('Imported ${imported.id}');
         });
       }
@@ -136,16 +146,10 @@ class _RecommendCoverModelsState extends State<RecommendCoverModels> {
       log.error('Pick a cover model failed', e, s);
       toast('failed'.tr);
     } finally {
-      await _deletePickedCopy();
-    }
-  }
-
-  /// The picker of a phone copies the file into the cache of the app
-  Future<void> _deletePickedCopy() async {
-    try {
-      await FilePicker.platform.clearTemporaryFiles();
-    } catch (e) {
-      log.debug('The file picker has no copy to delete: $e');
+      _isPicking = false;
+      if (path != null) {
+        recPickedFiles.deleteCopy(path);
+      }
     }
   }
 

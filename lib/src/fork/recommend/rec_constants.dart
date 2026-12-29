@@ -126,6 +126,12 @@ class RecConstants {
   static const double coverMinSelfTestCosine = 0.99;
   static const int defaultCoverThreads = 2;
 
+  /// Bytes of each of the small parts of an exported file, unpacked. See [RecTransferLimits] for the database.
+  static const int transferMaxTextSize = 1 << 20;
+
+  /// The dialog of a phone that saves a file wants its whole content in memory, so larger ones can only be shared
+  static const int transferMaxSaveSize = 64 << 20;
+
   static const int secondsPerDay = 86400;
 
   static const String backgroundAsset = 'assets/fork/rec_background_zh.jsonl.gz';
@@ -188,4 +194,22 @@ class RecKvKeys {
   /// '<name of the RecCoverBackendProblem>:<name of the backend>', and ':given_up' if it was in use and set back to the CPU. Exists until the
   /// user chooses one.
   static const String coverBackendProblem = 'cover_backend_problem';
+
+  /// JSON with the settings and the feed of an import whose data is already here, see [RecTransfer.finishImport]. Exists until they are applied.
+  static const String pendingImport = 'pending_import';
+
+  /// Name of an exported file that the file picker of iOS may have left in the documents, see [RecTransfer.deleteSavedCopy]
+  static const String savedCopy = 'saved_copy';
+
+  /// About this device or its network, not about the user or the data. An import neither takes them from the file nor changes those here.
+  static const Set<String> deviceLocal = {
+    cooldownUntil,
+    lastAutoRefreshAt,
+    coverLastError,
+    coverStarting,
+    coverUnfinishedStarts,
+    coverBackendProblem,
+    pendingImport,
+    savedCopy,
+  };
 }

@@ -1,7 +1,12 @@
 
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_head.dart';
@@ -23,6 +28,19 @@ import '../../filter_test_util.dart';
 import '../rec_test_util.dart';
 import 'rec_cover_test_util.dart';
 
+class _HookedDao extends RecDao {
+  /// Called when the candidates whose covers are embedded next are asked for
+  void Function() onListCandidates = () {};
+
+  _HookedDao(super.db);
+
+  @override
+  Future<List<RecCoverTask>> listCandidatesToEmbed({required String model, required int now, required int limit, bool shuffled = false}) {
+    onListCandidates();
+    return super.listCandidatesToEmbed(model: model, now: now, limit: limit, shuffled: shuffled);
+  }
+}
+
 /// The covers as a part of a refresh: 120 favorites with odd gids, 240 uploads, a small model instead of the real one
 void main() {
   setUpLog();
@@ -30,13 +48,15 @@ void main() {
 
   RecommendSetting originalSetting = recommendSetting;
 
-  late RecDao dao;
+  late _HookedDao dao;
   late FakeClock clock;
   late FakeCoverSource source;
   late FakeCoverEncoder encoder;
   late RecommendService service;
   late int? member;
   late List<String> feeds;
+  late StreamController<AppLifecycleState> lifecycle;
+  late RecommendService Function(String operatingSystem, {bool isLifecycleReal}) build;
   late Future<TrainingOutput> Function(TrainingInput input) trainTags;
 
   RecGallery metadata(int gid) {
@@ -48,7 +68,7 @@ void main() {
   }
 
   setUp(() {
-    dao = openMemoryDao();
+    dao = _HookedDao(openMemoryDao().db);
     clock = FakeClock();
     source = FakeCoverSource();
     encoder = FakeCoverEncoder();
@@ -61,7 +81,8 @@ void main() {
     recommendSetting.coversPerRefresh.value = 600;
 
     RecRequestGate gate = clock.gate(dao);
-    service = RecommendService(
+    lifecycle = StreamController(sync: true);
+    build = (operatingSystem, {isLifecycleReal = false}) => RecommendService(
       dao: dao,
       gate: gate,
       favoriteSync: RecFavoriteSync(
@@ -98,7 +119,10 @@ void main() {
       ]),
       train: (input) => trainTags(input),
       autoRefreshDelay: Duration.zero,
+      operatingSystem: operatingSystem,
+      lifecycle: isLifecycleReal ? null : lifecycle.stream,
     );
+    service = build('android');
   });
   tearDown(() => dao.close());
 
@@ -279,6 +303,334 @@ void main() {
       expect(await service.startInitialSync(), RecRunResult.completed);
       expect([source.urls.length, encoder.embeds, service.stats.covers.lastError], [1, 0, null]);
     });
+  });
+
+  group('in the background', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    tearDown(Get.reset);
+
+    Future<void> start(String operatingSystem, {bool isLifecycleReal = false}) async {
+      recommendSetting = RecommendSetting(operatingSystem: operatingSystem)
+        ..creatorBacklog.value = false
+        ..coversPerRefresh.value = 600
+        ..coverBackend.value = operatingSystem == 'ios' ? RecCoverBackend.coreMlProgram : RecCoverBackend.nnapi;
+      service = build(operatingSystem, isLifecycleReal: isLifecycleReal);
+      await service.doInitBean();
+    }
+
+    /// The first one is for the self-test
+    const int count = 6;
+
+    void leaveDuringCover(List<String?> markers) {
+      encoder.onEmbed = () async {
+        if (encoder.embeds == count) {
+          markers.add(await dao.getKv(RecKvKeys.coverStarting));
+          for (AppLifecycleState state in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+            lifecycle.add(state);
+          }
+        }
+      };
+    }
+
+    test('iOS ends the covers after the one at hand, nothing is recorded against the backend', () async {
+      await start('ios');
+      List<String?> markers = [];
+      leaveDuringCover(markers);
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect([encoder.embeds, encoder.releases, markers], [count, 1, ['coreMlProgram']]);
+
+      RecCoverStats covers = service.stats.covers;
+      expect(covers.embeddedFavorites + covers.embeddedCandidates, count - 1);
+      expect([covers.lastError, covers.backendProblem, covers.isPaused], [null, null, false]);
+      expect([service.phase, service.lastError, service.stats.lastRefreshAt], [RecPhase.idle, null, clock.seconds]);
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+
+      /// What the next start does after the suspended app was ended
+      await service.doAfterBeanReady();
+      expect([recommendSetting.coverBackend.value, service.stats.covers.backendProblem], [RecCoverBackend.coreMlProgram, null]);
+
+      /// They don't even begin before the app is back, the rest of a refresh works
+      encoder.onEmbed = () {};
+      expect(await service.refresh(), RecRunResult.completed);
+      expect([encoder.embeds, feeds.length, service.stats.covers.lastError], [count, 2, null]);
+
+      lifecycle.add(AppLifecycleState.hidden);
+      lifecycle.add(AppLifecycleState.inactive);
+      lifecycle.add(AppLifecycleState.resumed);
+      expect(await service.refresh(), RecRunResult.completed);
+      expect([service.stats.covers.embeddedFavorites, service.stats.covers.embeddedCandidates], [120, 240]);
+    });
+
+    test('iOS does not wait for a download', () async {
+      await start('ios');
+      source.onLoad = (_) {
+        lifecycle.add(AppLifecycleState.paused);
+        return Completer<void>().future;
+      };
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect([source.urls.length, encoder.releases, service.stats.covers.lastError], [1, 1, null]);
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+    });
+
+    test('losing the focus is not enough', () async {
+      await start('ios');
+      encoder.onEmbed = () => lifecycle.add(AppLifecycleState.inactive);
+      await service.startInitialSync();
+      expect([service.stats.covers.embeddedFavorites, service.stats.covers.embeddedCandidates], [120, 240]);
+    });
+
+    test('iOS is asked for its state if nothing else is given', () async {
+      await start('ios', isLifecycleReal: true);
+      addTearDown(() => WidgetsBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+      encoder.onEmbed = () {
+        if (encoder.embeds == count) {
+          for (AppLifecycleState state in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+            WidgetsBinding.instance.handleAppLifecycleStateChanged(state);
+          }
+        }
+      };
+      WidgetsBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect(encoder.embeds, count);
+    });
+
+    test('iOS starts no model if it was left while the covers were chosen', () async {
+      await start('ios');
+      dao.onListCandidates = () => lifecycle.add(AppLifecycleState.paused);
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect([encoder.loads, encoder.embeds, service.stats.covers.lastError], [0, 0, null]);
+      expect(recommendSetting.coverBackend.value, RecCoverBackend.coreMlProgram);
+    });
+
+    test('after a run nothing is recorded, whatever the app does then', () async {
+      await start('ios');
+      await service.startInitialSync();
+      for (AppLifecycleState state in [AppLifecycleState.paused, AppLifecycleState.hidden, AppLifecycleState.resumed]) {
+        lifecycle.add(state);
+        await Future.delayed(const Duration(milliseconds: 20));
+        expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+      }
+    });
+
+    test('a record that could not be written does not prevent later ones', () async {
+      await start('ios');
+      await dao.db.customStatement("CREATE TRIGGER fail BEFORE INSERT ON rec_kv WHEN new.k = 'cover_starting' BEGIN SELECT RAISE(ABORT, 'full'); END");
+      await expectLater(service.testCoverModel(), throwsA(anything));
+      await dao.db.customStatement('DROP TRIGGER fail');
+      List<String?> markers = [];
+      encoder.onEmbed = () async => markers.add(await dao.getKv(RecKvKeys.coverStarting));
+      expect((await service.testCoverModel()).cosine, closeTo(1, 1e-6));
+      expect(markers, everyElement('coreMlProgram'));
+      expect(await dao.getKv(RecKvKeys.coverStarting), isNull);
+    });
+
+    group('a failure', () {
+      const List<AppLifecycleState> leave = [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused];
+      const List<AppLifecycleState> comeBack = [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed];
+      Object? problem() => service.stats.covers.backendProblem;
+
+      /// Loading or computing fails in some way, after the app went through [states]
+      void breakModel(String how, List<AppLifecycleState> states) {
+        FutureOr<void> fail() {
+          states.forEach(lifecycle.add);
+          return how == 'nonsense' ? null : throw TimeoutException(how);
+        }
+
+        encoder.onLoad = () => how == 'load' ? fail() : null;
+        encoder.onEmbed = () => how == 'load' ? null : fail();
+        if (how == 'nonsense') {
+          encoder.output = (_) => Float32List.fromList([0, 1, 0]);
+        }
+      }
+
+      for (String how in ['load', 'embed', 'nonsense']) {
+        for ((String, List<AppLifecycleState>) row in [('in the background', leave), ('after it', [...leave, ...comeBack])]) {
+          test('of the start ($how) ${row.$1} says nothing about the backend', () async {
+            await start('ios');
+            breakModel(how, row.$2);
+            expect(await service.startInitialSync(), RecRunResult.completed);
+
+            /// The CPU wasn't tried either
+            expect([encoder.loads, encoder.releases], [1, 1]);
+            expect([recommendSetting.coverBackend.value, problem(), service.stats.covers.lastError], [RecCoverBackend.coreMlProgram, null, null]);
+            expect([service.phase, service.stats.lastRefreshAt, await dao.getKv(RecKvKeys.coverStarting)], [RecPhase.idle, clock.seconds, null]);
+          });
+
+          test('of the change to another model ($how) ${row.$1} changes nothing', () async {
+            await start('ios');
+            await service.reloadState();
+            Directory directory = Directory.systemTemp.createTempSync('jhentai_rec_cover_file_');
+            addTearDown(() => directory.deleteSync(recursive: true));
+            File file = File('${directory.path}/x')..writeAsStringSync(importableTestBytes);
+            await service.importCoverModel(file.path);
+            await dao.setKv(RecKvKeys.coverLastError, 'x');
+
+            breakModel(how, row.$2);
+            await expectLater(service.useCoverModel(importableTestSpec), throwsA(isA<RecCoverInterruptedException>()));
+            await service.reloadState();
+            expect([service.stats.covers.model, service.stats.covers.lastError], [testCoverSpec, 'x']);
+            expect([recommendSetting.coverBackend.value, problem()], [RecCoverBackend.coreMlProgram, null]);
+
+            /// Works when the app stays
+            comeBack.forEach(lifecycle.add);
+            encoder
+              ..onLoad = (() {})
+              ..onEmbed = (() {})
+              ..output = FakeCoverEncoder().output;
+            await service.useCoverModel(importableTestSpec);
+            expect([service.stats.covers.model, recommendSetting.coverBackend.value], [importableTestSpec, RecCoverBackend.coreMlProgram]);
+          });
+        }
+
+        test('without the background ($how) still gives up the backend', () async {
+          await start('ios');
+
+          /// Being there before is no excuse, nor is losing the focus
+          [...leave, ...comeBack].forEach(lifecycle.add);
+          breakModel(how, [AppLifecycleState.inactive]);
+          expect(await service.startInitialSync(), RecRunResult.completed);
+          expect(recommendSetting.coverBackend.value, RecCoverBackend.cpu);
+          expect(problem(), (backend: RecCoverBackend.coreMlProgram, problem: RecCoverBackendProblem.failed, isGivenUp: true));
+        });
+      }
+
+      test('that begins in the background counts as one there', () async {
+        await start('ios');
+        await service.reloadState();
+        leave.forEach(lifecycle.add);
+        breakModel('load', []);
+        await expectLater(service.useCoverModel(testCoverSpec), throwsA(isA<RecCoverInterruptedException>()));
+        expect(recommendSetting.coverBackend.value, RecCoverBackend.coreMlProgram);
+      });
+
+      test('of a cover later on is no error of the step', () async {
+        await start('ios');
+        encoder.onEmbed = () {
+          if (encoder.embeds == count) {
+            leave.forEach(lifecycle.add);
+            throw TimeoutException('x');
+          }
+        };
+        expect(await service.startInitialSync(), RecRunResult.completed);
+        expect([encoder.embeds, encoder.releases, service.stats.covers.lastError], [count, 1, null]);
+        expect([recommendSetting.coverBackend.value, problem()], [RecCoverBackend.coreMlProgram, null]);
+      });
+    });
+
+    group('during a long start of the model', () {
+      late Completer<void> loading;
+      late Completer<void> isLoading;
+
+      setUp(() {
+        loading = Completer();
+        isLoading = Completer();
+        encoder.onLoad = () {
+          isLoading.complete();
+          return loading.future;
+        };
+      });
+
+      Future<String?> marker() async {
+        /// What a change of the state causes takes a moment
+        await Future.delayed(const Duration(milliseconds: 20));
+        return dao.getKv(RecKvKeys.coverStarting);
+      }
+
+      /// Another start of the app with what is stored now
+      Future<void> expectNothingRecorded(RecCoverBackend backend) async {
+        FakeCoverEncoder unused = encoder;
+        encoder = FakeCoverEncoder();
+        RecommendService next = build('ios');
+        await next.doAfterBeanReady();
+        expect([recommendSetting.coverBackend.value, next.stats.covers.backendProblem, next.stats.covers.isPaused], [backend, null, false]);
+        expect(await dao.getKv(RecKvKeys.coverUnfinishedStarts), isNull);
+        encoder = unused;
+      }
+
+      for (RecCoverBackend backend in [RecCoverBackend.coreMlProgram, RecCoverBackend.cpu]) {
+        test('iOS takes the record back while it is in the background, with ${backend.name}', () async {
+          await start('ios');
+          recommendSetting.coverBackend.value = backend;
+          Future<RecRunResult> run = service.startInitialSync();
+          await isLoading.future;
+          expect(await marker(), backend.name);
+
+          lifecycle.add(AppLifecycleState.paused);
+          expect(await marker(), isNull);
+          await expectNothingRecorded(backend);
+
+          lifecycle.add(AppLifecycleState.hidden);
+          expect(await marker(), backend.name);
+          lifecycle.add(AppLifecycleState.resumed);
+          expect(await marker(), backend.name);
+          loading.complete();
+          await run;
+          expect(await marker(), isNull);
+        });
+      }
+
+      test('iOS as well while the user compares the backends', () async {
+        await start('ios');
+        recommendSetting.coverBackend.value = RecCoverBackend.xnnpack;
+        List<String?> markers = [];
+        encoder.onEmbed = () async => encoder.embeds % 5 == 0 ? markers.add(await dao.getKv(RecKvKeys.coverStarting)) : null;
+        Future<void> comparison = service.compareCoverBackends();
+        await isLoading.future;
+        expect(await marker(), 'cpu');
+        lifecycle.add(AppLifecycleState.paused);
+        expect(await marker(), isNull);
+
+        /// The tests that begin in the background aren't recorded either
+        encoder.onLoad = () => encoder.loads == 3 ? lifecycle.add(AppLifecycleState.hidden) : null;
+        loading.complete();
+        await comparison;
+        expect(markers, [null, null, 'coreMlProgram', 'coreMlNeuralNetwork']);
+        expect(await marker(), isNull);
+        await expectNothingRecorded(RecCoverBackend.xnnpack);
+      });
+
+      test('iOS leaves it away when the app ends', () async {
+        await start('ios');
+        Future<void> selfTest = service.testCoverModel();
+        await isLoading.future;
+        lifecycle.add(AppLifecycleState.paused);
+        lifecycle.add(AppLifecycleState.detached);
+        expect(await marker(), isNull);
+        loading.complete();
+        await selfTest;
+      });
+
+      test('iOS keeps the record of a crash of an earlier start', () async {
+        await start('ios');
+        await dao.setKv(RecKvKeys.coverStarting, 'coreMlProgram');
+        lifecycle.add(AppLifecycleState.paused);
+        lifecycle.add(AppLifecycleState.resumed);
+        expect(await marker(), 'coreMlProgram');
+      });
+
+      test('Android keeps it all the time', () async {
+        await start('android');
+        Future<RecRunResult> run = service.startInitialSync();
+        await isLoading.future;
+        for (AppLifecycleState state in [AppLifecycleState.paused, AppLifecycleState.hidden, AppLifecycleState.resumed]) {
+          lifecycle.add(state);
+          expect(await marker(), 'nnapi');
+        }
+        loading.complete();
+        await run;
+        expect(await marker(), isNull);
+      });
+    });
+
+    for (String operatingSystem in ['android', 'linux']) {
+      test('$operatingSystem goes on', () async {
+        await start(operatingSystem);
+        leaveDuringCover([]);
+        expect(await service.startInitialSync(), RecRunResult.completed);
+        expect([service.stats.covers.embeddedFavorites, service.stats.covers.embeddedCandidates], [120, 240]);
+        expect(service.stats.covers.head, isNotNull);
+      });
+    }
   });
 
   test('switching off and on ends a pause after crashes', () async {

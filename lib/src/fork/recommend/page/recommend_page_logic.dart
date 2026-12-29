@@ -51,7 +51,7 @@ class RecommendPageLogic extends BasePageLogic {
   @override
   Future<void> onInit() {
     _disposers.addAll([
-      recommendService.addListenerId(RecommendService.resetId, handleClearAndRefresh),
+      recommendService.addListenerId(RecommendService.resetId, _onReset),
       recommendService.addListenerId(RecommendService.rankingId, _onRankingChanged),
       recommendService.addListenerId(RecommendService.statusId, _onStatusChanged),
     ]);
@@ -141,6 +141,21 @@ class RecommendPageLogic extends BasePageLogic {
 
   /// Also when no list is built
   bool get _isAtTop => state.scrollController.positions.every((position) => !position.hasPixels || position.pixels <= _topTolerance);
+
+  void _onReset() {
+    unawaited(_reloadFeed());
+    handleClearAndRefresh();
+  }
+
+  /// It may have been replaced by an import
+  Future<void> _reloadFeed() async {
+    await state.searchConfigInitCompleter.future;
+    try {
+      state.searchConfig = await recommendService.loadFeed();
+    } catch (e, s) {
+      log.error('Read the feed of the recommender failed', e, s);
+    }
+  }
 
   void _onRankingChanged() {
     /// Otherwise it's the user favoriting something, the card stays until the next load

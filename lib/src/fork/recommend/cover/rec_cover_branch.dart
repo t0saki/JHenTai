@@ -94,6 +94,14 @@ class RecCoverBranch {
   /// Starts of the model that are going on in this process, see [_recordStart]
   int _recordedStarts = 0;
 
+  /// What the last one of them has recorded, null if there is none
+  String? _marker;
+  bool _isSuspended = false;
+
+  /// How often that has begun
+  int _suspensions = 0;
+  Future<void> _markerWrites = Future.value();
+
   RecCoverBranch({
     required this.dao,
     RecCoverSource? source,
@@ -164,15 +172,64 @@ class RecCoverBranch {
   Future<T> _recordStart<T>(String marker, Future<T> Function() action) async {
     await noteUnfinishedStart();
     _recordedStarts++;
+    _marker = marker;
     try {
-      await dao.setKv(RecKvKeys.coverStarting, marker);
+      await _storeMarker();
       return await action();
     } finally {
       _recordedStarts--;
       if (_recordedStarts == 0) {
-        await dao.deleteKv(RecKvKeys.coverStarting);
+        _marker = null;
+        await _storeMarker();
       }
     }
+  }
+
+  /// One after the other, and each one with the state of that moment: the last one is right, whatever changed meanwhile
+  Future<void> _storeMarker() {
+    Future<void> write = _markerWrites.then((_) {
+      String? marker = _isSuspended ? null : _marker;
+      return marker == null ? dao.deleteKv(RecKvKeys.coverStarting) : dao.setKv(RecKvKeys.coverStarting, marker);
+    });
+    _markerWrites = write.then((_) {}, onError: (_) {});
+    return write;
+  }
+
+  /// While the system may end the app at any time, that isn't a crash: nothing is recorded, not even a start that is going on. Afterwards it is
+  /// again, if it is still going on.
+  Future<void> setSuspended(bool value) async {
+    if (value) {
+      _suspensions++;
+    }
+    _isSuspended = value;
+
+    /// One that is stored but not of this process is that of a crash, see [noteUnfinishedStart]
+    if (_marker != null) {
+      await _storeMarker();
+    }
+  }
+
+  /// Calls [test]. If the app was suspended at any moment meanwhile, a failure says nothing about the backend. The time goes on while the app
+  /// stands still, so even a timeout after it is back may be caused by that.
+  Future<({bool isPassed, bool wasSuspended, Object? error})> _testBackend(
+    RecCoverBackend backend,
+    Future<RecCoverSelfTestResult> Function() test,
+  ) async {
+    bool wasSuspended = _isSuspended;
+    int suspensions = _suspensions;
+    bool isPassed = false;
+    Object? error;
+    try {
+      RecCoverSelfTestResult result = await test();
+      isPassed = _isPassed(result);
+      if (!isPassed) {
+        log.warning('The cover model gives cosine ${result.cosine} with ${backend.label}');
+      }
+    } catch (e) {
+      error = e;
+      log.warning('The cover model does not work with ${backend.label}', e);
+    }
+    return (isPassed: isPassed, wasSuspended: wasSuspended || suspensions != _suspensions, error: error);
   }
 
   /// Drivers may crash at any time, not only at the start. The CPU has proven itself with the first embedding.
@@ -239,6 +296,9 @@ class RecCoverBranch {
       return;
     }
 
+    /// The app may have left the foreground meanwhile
+    check();
+
     /// Without a model there is no point in downloading covers
     ({RecCoverEncoder encoder, RecCoverBackend backend}) started = await _startEncoder(spec);
     RecCoverEncoder encoder = started.encoder;
@@ -259,18 +319,20 @@ class RecCoverBranch {
     RecCoverRuntime runtime = _runtime;
     if (runtime.backend != RecCoverBackend.cpu) {
       RecCoverEncoder encoder = _createEncoder(spec, models.fileOf(spec), runtime);
-      try {
-        RecCoverSelfTestResult result = await _recordStart(runtime.backend.name, () => _compareWithReference(spec, encoder, runs: 1));
-        if (_isPassed(result)) {
-          return (encoder: encoder, backend: runtime.backend);
-        }
-        log.warning('The cover model gives cosine ${result.cosine} with ${runtime.backend.label}, use the CPU');
-      } on RecCoverModelMissingException {
-        rethrow;
-      } catch (e) {
-        log.warning('The cover model does not work with ${runtime.backend.label}, use the CPU', e);
+      ({bool isPassed, bool wasSuspended, Object? error}) test = await _testBackend(
+        runtime.backend,
+        () => _recordStart(runtime.backend.name, () => _compareWithReference(spec, encoder, runs: 1)),
+      );
+      if (test.isPassed) {
+        return (encoder: encoder, backend: runtime.backend);
+      }
+      if (test.error is RecCoverModelMissingException) {
+        throw test.error!;
       }
       await _recordUse(runtime.backend, encoder.release);
+      if (test.wasSuspended) {
+        throw const RecSyncException(RecStopReason.cancelled, 'The app left the foreground while the cover model was started');
+      }
       await _giveUpBackend(runtime.backend, RecCoverBackendProblem.failed);
     }
 
@@ -548,11 +610,11 @@ class RecCoverBranch {
     await dao.deleteKv(RecKvKeys.coverBackendProblem);
   }
 
-  /// Tests the current model with every backend. Changes nothing.
+  /// Tests the current model with every backend of this platform. Changes nothing.
   Future<List<RecCoverBackendResult>> compareBackends() async {
     RecCoverModelSpec spec = models.active;
     List<RecCoverBackendResult> results = [];
-    for (RecCoverBackend backend in RecCoverBackend.values) {
+    for (RecCoverBackend backend in recommendSetting.coverBackendOptions) {
       try {
         RecCoverSelfTestResult result = await _selfTest(spec, models.fileOf(spec), (backend: backend, threads: _runtime.threads));
         results.add((backend: backend, isAvailable: true, result: result, error: null));
@@ -598,7 +660,8 @@ class RecCoverBranch {
     File partial = await models.createPartialFile(spec, isDownload: false);
     try {
       await file.copy(partial.path);
-      await _testAndInstall(spec, partial);
+      await _testModel(spec, partial);
+      await models.install(partial, spec);
       return spec;
     } finally {
       await _deleteIfExists(partial);
@@ -615,24 +678,29 @@ class RecCoverBranch {
   /// Same as [importModel] for the result of [downloadModel], which is gone afterwards in any case
   Future<void> installDownload(RecCoverModelSpec spec, File partial) async {
     try {
-      if ((await models.identify(partial))?.id != spec.id) {
-        throw const RecCoverInstallException(RecCoverInstallError.wrongFile);
-      }
-      await _testAndInstall(spec, partial);
+      await verifyModel(spec, partial);
+      await models.install(partial, spec);
     } finally {
       await _deleteIfExists(partial);
     }
   }
 
+  /// Throws a [RecCoverInstallException], or whatever else went wrong, if [file] isn't the one of [spec] or doesn't work on this device
+  Future<void> verifyModel(RecCoverModelSpec spec, File file) async {
+    if ((await models.identify(file))?.id != spec.id) {
+      throw const RecCoverInstallException(RecCoverInstallError.wrongFile);
+    }
+    await _testModel(spec, file);
+  }
+
   /// On the CPU, which every model has to work with
-  Future<void> _testAndInstall(RecCoverModelSpec spec, File partial) async {
+  Future<void> _testModel(RecCoverModelSpec spec, File file) async {
     RecCoverRuntime runtime = (backend: RecCoverBackend.cpu, threads: _runtime.threads);
-    RecCoverSelfTestResult result = await _selfTest(spec, partial, runtime, marker: _installMarker);
+    RecCoverSelfTestResult result = await _selfTest(spec, file, runtime, marker: _installMarker);
     if (!_isPassed(result)) {
       throw RecCoverInstallException.selfTestFailed(result.cosine);
     }
-    await models.install(partial, spec);
-    log.info('Installed the cover model ${spec.id}, cosine ${result.cosine}, ${result.medianMs} ms');
+    log.info('The cover model ${spec.id} works, cosine ${result.cosine}, ${result.medianMs} ms');
   }
 
   /// Instead of [installDownload]
@@ -644,7 +712,8 @@ class RecCoverBranch {
     }
   }
 
-  /// Ranks with [spec] from now on, which must be installed. If it doesn't work with the chosen backend, that is the CPU from now on.
+  /// Ranks with [spec] from now on, which must be installed. If it doesn't work with the chosen backend, that is the CPU from now on. Throws a
+  /// [RecCoverInterruptedException] if that can't be told, and nothing changes.
   Future<void> useModel(RecCoverModelSpec spec) async {
     if (!models.isInstalled(spec)) {
       throw RecCoverModelMissingException(models.fileOf(spec)!.path);
@@ -652,13 +721,12 @@ class RecCoverBranch {
 
     RecCoverRuntime runtime = _runtime;
     if (runtime.backend != RecCoverBackend.cpu) {
-      bool isPassed = false;
-      try {
-        isPassed = _isPassed(await _selfTest(spec, models.fileOf(spec), runtime));
-      } catch (e) {
-        log.warning('The cover model ${spec.id} does not work with ${runtime.backend.label}', e);
+      ({bool isPassed, bool wasSuspended, Object? error}) test =
+          await _testBackend(runtime.backend, () => _selfTest(spec, models.fileOf(spec), runtime));
+      if (!test.isPassed && test.wasSuspended) {
+        throw const RecCoverInterruptedException();
       }
-      if (!isPassed) {
+      if (!test.isPassed) {
         await _giveUpBackend(runtime.backend, RecCoverBackendProblem.failed);
       }
     }

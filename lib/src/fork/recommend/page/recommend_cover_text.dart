@@ -16,6 +16,7 @@ String describeRecCoverError(Object error) {
     RecCoverDownloadException(reason: RecCoverDownloadError.malformedToken) => 'recommendCoverTokenMalformed'.tr,
     RecCoverDownloadException(reason: RecCoverDownloadError.unauthorized) => 'recommendCoverUnauthorized'.tr,
     RecCoverDownloadException(reason: RecCoverDownloadError.forbidden) => 'recommendCoverForbidden'.tr,
+    RecCoverInterruptedException() => 'recommendCoverInterrupted'.tr,
     RecCoverDownloadException(:String message) => '${'recommendCoverDownloadFailed'.tr}: $message',
     _ => '${'failed'.tr}: $error',
   };

@@ -51,6 +51,9 @@ List<String> extractFeatures(RecItem item) {
   return features.toList();
 }
 
+/// Whether [feature] is one [extractFeatures] could have made, or the bias, which is stored as ''
+bool isFeature(String feature) => feature.isEmpty || RegExp(r'^(t:[^:]+:|[kpbu]:).', dotAll: true).hasMatch(feature);
+
 /// 0..6, see [_pageBucketEdges]
 int pageBucket(int pages) => _pageBucketEdges.where((edge) => edge <= pages).length;
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -11,6 +12,8 @@ import 'package:jhentai/src/fork/recommend/rec_item.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
 import 'package:jhentai/src/fork/recommend/rec_trainer.dart';
 import 'package:jhentai/src/fork/recommend/rec_training_set.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_transfer_limits.dart';
+import 'package:jhentai/src/service/log.dart';
 
 /// Opened by the first query
 RecDao recDao = RecDao(RecDatabase(openRecDatabase()));
@@ -21,6 +24,8 @@ typedef RecGidToken = ({int gid, String token});
 typedef RecCoverTask = ({int gid, String thumb, bool hasFailed});
 
 typedef RecHHDownload = ({int gid, int ts, String resolution});
+
+typedef _Column = ({String name, String type, bool isNullable});
 
 /// A row of rec_favorite
 class RecFavorite {
@@ -724,11 +729,148 @@ class RecDao {
   /// Drops all rows of all tables, except a running cooldown: starting over must not hit a site that just complained
   Future<void> clearAll() {
     return db.transaction(() async {
-      for (String table in ['rec_gallery', 'rec_favorite', 'rec_candidate', 'rec_weight', 'rec_hh', 'rec_cover']) {
-        await _update('DELETE FROM $table');
+      for (String table in RecDatabase.tables) {
+        if (table != 'rec_kv') {
+          await _update('DELETE FROM $table');
+        }
       }
       await _update('DELETE FROM rec_kv WHERE k <> ?', [RecKvKeys.cooldownUntil]);
     });
+  }
+
+  // ---------------------------------------------------------------- export and import
+
+  /// Writes a consistent copy of the whole database to [file], which must not exist yet. Not inside of a transaction.
+  Future<void> copyTo(File file) => db.customStatement('VACUUM INTO ?', [file.path]);
+
+  /// The number of embeddings of each cover model, the most frequent ones first
+  Future<List<({String model, int count})>> countEmbeddingsByModel({int limit = 10}) async {
+    List<Map<String, Object?>> rows = await _select(
+      'SELECT model, COUNT(*) AS n FROM rec_cover WHERE emb IS NOT NULL GROUP BY model ORDER BY n DESC, model LIMIT ?',
+      [limit],
+    );
+    return [for (Map<String, Object?> row in rows) (model: row['model'] as String, count: row['n'] as int)];
+  }
+
+  /// The columns of [table] as they are in this database
+  Future<List<_Column>> _columnsOf(String table) async {
+    return [
+      for (Map<String, Object?> row in await _select('PRAGMA table_info($table)'))
+        (name: row['name'] as String, type: row['type'] as String, isNullable: row['notnull'] == 0 && row['pk'] == 0),
+    ];
+  }
+
+  /// Also whether the indexes agree with their tables
+  Future<bool> isIntact() async => (await _select('PRAGMA integrity_check(1)')).single.values.single == 'ok';
+
+  /// Whether every table has exactly the columns it has in [reference], in any order
+  Future<bool> hasColumnsOf(RecDao reference) async {
+    for (String table in RecDatabase.tables) {
+      Set<(String, String)> expected = {for (_Column column in await reference._columnsOf(table)) (column.name, column.type)};
+      List<_Column> columns = await _columnsOf(table);
+      if (columns.length != expected.length || !expected.containsAll(columns.map((column) => (column.name, column.type)))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Whether there is no more in any table than [limits] allow. Never loads a value, however large it is, and asks no index, which may say
+  /// something else than the table.
+  Future<bool> isWithin(RecTransferLimits limits) async {
+    for (String table in RecDatabase.tables) {
+      (int rows, int size) allowed = switch (table) {
+        'rec_kv' => (limits.kvRows, limits.kvSize),
+        'rec_weight' => (limits.weights, limits.featureSize),
+        _ => (limits.rows, limits.valueSize),
+      };
+      String largest = (await _columnsOf(table)).map((column) => 'COALESCE(MAX(octet_length(${column.name})), 0)').join(', ');
+      Map<String, Object?> row = (await _select('SELECT COUNT(*) AS n, MAX($largest, 0) AS largest FROM $table NOT INDEXED')).single;
+      if (row['n'] as int > allowed.$1 || row['largest'] as int > allowed.$2) {
+        return false;
+      }
+    }
+    return await _count('SELECT COALESCE(SUM(octet_length(feature)), 0) AS n FROM rec_weight NOT INDEXED') <= limits.featuresSize;
+  }
+
+  /// Conditions for values this app never stores. SQLite itself accepts nearly everything everywhere.
+  static String _isWrongValue(_Column column) {
+    String name = column.name;
+    (String types, String condition) allowed = switch (column.type) {
+      /// Calculations with larger ones could overflow
+      'INTEGER' => ("'integer'", '$name BETWEEN -9007199254740992 AND 9007199254740992'),
+
+      /// Finite
+      'REAL' => ("'real', 'integer'", 'abs($name) <= 1.7976931348623157e308'),
+      'TEXT' => ("'text'", 'TRUE'),
+      'BLOB' => ("'blob'", 'TRUE'),
+      _ => throw StateError('Unknown type ${column.type}'),
+    };
+    return "(typeof($name) NOT IN (${allowed.$1}${column.isNullable ? ", 'null'" : ''}) OR NOT (${allowed.$2}))";
+  }
+
+  /// Whether every column has only values of its type
+  Future<bool> hasRightTypes() async {
+    for (String table in RecDatabase.tables) {
+      String isWrong = (await _columnsOf(table)).map(_isWrongValue).join(' OR ');
+      if (await _count('SELECT EXISTS (SELECT 1 FROM $table WHERE $isWrong) AS n') != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<bool> hasEmbeddingsOfLength(int dimension, {required String model}) async =>
+      await _count('SELECT EXISTS (SELECT 1 FROM rec_cover WHERE model = ? AND length(emb) <> ?) AS n', [model, dimension]) == 0;
+
+  /// Calls [onRow] with every row of [table], a few at a time. Leaves out what isn't a number or a text.
+  Future<void> readAll(String table, void Function(Map<String, Object?> row) onRow) async {
+    String columns = (await _columnsOf(table)).where((column) => column.type != 'BLOB').map((column) => column.name).join(', ');
+
+    /// The values of rec_kv may be large
+    int limit = table == 'rec_kv' ? 10 : 100;
+    int? last;
+    while (true) {
+      List<Map<String, Object?>> rows = await _select(
+        'SELECT rowid AS position_, $columns FROM $table ${last == null ? '' : 'WHERE rowid > ?'} ORDER BY rowid LIMIT $limit',
+        [if (last != null) last],
+      );
+      if (rows.isEmpty) {
+        return;
+      }
+      rows.forEach(onRow);
+      last = rows.last['position_'] as int;
+    }
+  }
+
+  static const String _imported = 'rec_imported';
+
+  /// Replaces all rows by those of the database in [file]. Only the [RecKvKeys.deviceLocal] stay as they are. [beforeCommit] is a part of it: if
+  /// anything fails, everything is as before.
+  Future<void> replaceBy(File file, {Future<void> Function()? beforeCommit}) async {
+    String deviceLocal = _marks(RecKvKeys.deviceLocal.toList());
+
+    /// Neither this nor the end of it is possible inside of a transaction
+    await db.customStatement('ATTACH DATABASE ? AS $_imported', [file.path]);
+    try {
+      await db.transaction(() async {
+        for (String table in RecDatabase.tables) {
+          String columns = (await _columnsOf(table)).map((column) => column.name).join(', ');
+          String condition = table == 'rec_kv' ? 'WHERE k NOT IN ($deviceLocal)' : '';
+          List<Object?> args = table == 'rec_kv' ? RecKvKeys.deviceLocal.toList() : const [];
+          await _update('DELETE FROM main.$table $condition', args);
+          await _update('INSERT INTO main.$table ($columns) SELECT $columns FROM $_imported.$table NOT INDEXED $condition', args);
+        }
+        await beforeCommit?.call();
+      });
+    } finally {
+      try {
+        await db.customStatement('DETACH DATABASE $_imported');
+      } catch (e, s) {
+        /// What counts is whether the transaction succeeded
+        log.error('Detach the imported database failed', e, s);
+      }
+    }
   }
 
   Future<List<Map<String, Object?>>> _select(String sql, [List<Object?> args = const []]) async {

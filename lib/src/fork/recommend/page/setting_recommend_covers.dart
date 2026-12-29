@@ -35,11 +35,21 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
   /// Why the last choice of a backend was refused
   String? _backendError;
 
-  /// Runs use the model as well
-  bool get _isIdle => _task == null && !widget.service.isRunning;
+  /// Id of the model in use the three texts are about
+  String? _textModel;
+
+  /// Runs and imports use the model as well
+  bool get _isIdle => _task == null && !widget.service.isRunning && widget.service.transferStep == null;
 
   @override
   Widget build(BuildContext context) {
+    /// An import may have changed it
+    String model = widget.service.stats.covers.model.id;
+    if (_textModel != model) {
+      _textModel = model;
+      _testResult = _comparison = _backendError = null;
+    }
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -165,7 +175,7 @@ class _SettingRecommendCoversState extends State<SettingRecommendCovers> {
           elevation: 4,
           alignment: AlignmentDirectional.centerEnd,
           onChanged: _isIdle ? (RecCoverBackend? backend) => _selectBackend(backend!) : null,
-          items: [for (RecCoverBackend backend in RecCoverBackend.values) DropdownMenuItem(value: backend, child: Text(backend.label))],
+          items: [for (RecCoverBackend backend in recommendSetting.coverBackendOptions) DropdownMenuItem(value: backend, child: Text(backend.label))],
         ),
       ),
     );

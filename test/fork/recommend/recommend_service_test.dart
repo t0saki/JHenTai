@@ -876,6 +876,7 @@ void main() {
   });
 
   test('settings survive a restart, values without an option are ignored', () async {
+    recommendSetting = RecommendSetting(operatingSystem: 'android')..creatorBacklog.value = false;
     expect(jsonDecode(recommendSetting.toConfigString()), {
       'autoRefresh': true, 'retentionDays': 30, 'maxPagesPerRefresh': 8, 'creatorBacklog': false, 'useCovers': true, 'coversPerRefresh': 300, //
       'coverModel': null, 'coverBackend': 'cpu', 'coverThreads': 2, //
@@ -890,7 +891,7 @@ void main() {
     await recommendSetting.saveCoverBackend(RecCoverBackend.nnapi);
     await recommendSetting.saveCoverThreads(4);
 
-    RecommendSetting restored = RecommendSetting();
+    RecommendSetting restored = RecommendSetting(operatingSystem: 'android');
     await restored.initBean();
     expect(restored.toConfigString(), recommendSetting.toConfigString());
 

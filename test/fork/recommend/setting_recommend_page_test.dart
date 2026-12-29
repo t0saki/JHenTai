@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,10 +11,12 @@ import 'package:jhentai/src/fork/recommend/cover/rec_cover_encoder.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_head.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_model_store.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_spec.dart';
+import 'package:jhentai/src/fork/recommend/page/recommend_picked_file.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
 import 'package:jhentai/src/fork/recommend/page/setting_recommend_page.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
 import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
+import 'package:path/path.dart' as p;
 
 import 'recommend_ui_test_util.dart';
 
@@ -19,7 +24,10 @@ class _FakeFilePicker extends FilePicker {
   final String? path;
   final List<String> calls;
 
-  _FakeFilePicker(this.path, this.calls);
+  /// The answer waits for this
+  final Future<void>? answer;
+
+  _FakeFilePicker(this.path, this.calls, {this.answer});
 
   @override
   Future<FilePickerResult?> pickFiles({
@@ -36,6 +44,10 @@ class _FakeFilePicker extends FilePicker {
     bool lockParentWindow = false,
     bool readSequential = false,
   }) async {
+    if (answer != null) {
+      calls.add('pickFiles');
+      await answer;
+    }
     return path == null ? null : FilePickerResult([PlatformFile(name: 'model.onnx', size: 1, path: path)]);
   }
 
@@ -52,7 +64,7 @@ void main() {
   RecommendSetting originalSetting = recommendSetting;
   setUp(() {
     service = getService();
-    recommendSetting = RecommendSetting();
+    recommendSetting = RecommendSetting(operatingSystem: 'android');
   });
   tearDown(() => recommendSetting = originalSetting);
 
@@ -306,14 +318,21 @@ void main() {
         await pumpModels(tester);
         FilePicker.platform = _FakeFilePicker(null, service.calls);
         await tap(tester, '导入文件');
-        expect(service.calls, ['clearTemporaryFiles']);
+        expect(service.calls, isEmpty);
 
         service.calls.clear();
-        FilePicker.platform = _FakeFilePicker('/cache/model.onnx', service.calls);
+        Directory cache = Directory.systemTemp.createTempSync('jhentai_rec_cache_');
+        addTearDown(() => cache.deleteSync(recursive: true));
+        File picked = File(p.join(cache.path, 'model.onnx'))..writeAsStringSync('x');
+        RecPickedFiles original = recPickedFiles;
+        recPickedFiles = RecPickedFiles(operatingSystem: 'android', directories: () => [cache]);
+        addTearDown(() => recPickedFiles = original);
+        FilePicker.platform = _FakeFilePicker(picked.path, service.calls);
         service.coverError = const RecCoverInstallException(RecCoverInstallError.unknownFile);
         await tap(tester, '导入文件');
         expect(find.textContaining('不是支持的模型文件'), findsOneWidget);
-        expect(service.calls, ['importCoverModel(/cache/model.onnx)', 'clearTemporaryFiles']);
+        expect(service.calls, ['importCoverModel(${picked.path})']);
+        expect([picked.existsSync(), service.pickedExisted], [false, [true]]);
 
         service.coverError = const RecCoverInstallException.selfTestFailed(0.5);
         await tap(tester, '导入文件');
@@ -322,6 +341,54 @@ void main() {
         await tap(tester, '导入文件');
         expect(find.textContaining('相似度 0.5000'), findsNothing);
       });
+    });
+
+    testWidgets('a second tap while the picker opens does nothing', (tester) async {
+      await pumpPage(tester);
+      await tap(tester, '封面模型');
+      Completer<void> answer = Completer();
+      FilePicker.platform = _FakeFilePicker(null, service.calls, answer: answer.future);
+
+      /// Of another model, it is the same picker
+      await tester.tap(find.text('导入文件').first);
+      await settle(tester);
+      await tap(tester, '导入文件');
+      expect(service.calls, ['pickFiles']);
+      answer.complete();
+      await settle(tester);
+      await tap(tester, '导入文件');
+      expect(service.calls, ['pickFiles', 'pickFiles']);
+    });
+
+    testWidgets('results of another model are gone when an import has changed it', (tester) async {
+      setCovers(const RecCoverStats());
+      service.comparison = [(backend: RecCoverBackend.cpu, isAvailable: true, result: (cosine: 1.0, medianMs: 123), error: null)];
+      await pumpPage(tester);
+      await tap(tester, '测试封面模型');
+      await tap(tester, '比较推理后端');
+      service.coverError = const RecCoverBackendUnavailableException(RecCoverBackend.nnapi, 'x');
+      await tester.tap(find.byType(DropdownButton<RecCoverBackend>));
+      await settle(tester);
+      await tap(tester, 'NNAPI');
+      List<Finder> texts = [find.textContaining('210 毫秒'), find.textContaining('123 毫秒'), find.textContaining('未启用 NNAPI')];
+      expect(texts, everyElement(findsOneWidget));
+
+      /// What an import does that keeps the model, then one that doesn't
+      void import(RecCoverModelSpec model) {
+        setCovers(RecCoverStats(model: model));
+        service.update([RecommendService.statsId]);
+        service.update([RecommendService.rankingId, RecommendService.resetId, RecommendService.coverModelsId]);
+        service.update([RecommendService.statusId]);
+      }
+
+      import(builtInCoverModel);
+      await tester.pump();
+      expect(texts, everyElement(findsOneWidget));
+      import(mobileNetV4CoverModel);
+      await tester.pump();
+      expect(texts, everyElement(findsNothing));
+      await tap(tester, '测试封面模型');
+      expect(texts.first, findsOneWidget);
     });
 
     group('backend', () {
@@ -350,6 +417,21 @@ void main() {
         await tap(tester, '2');
         await tap(tester, '4');
         expect(recommendSetting.coverThreads.value, 4);
+      });
+
+      testWidgets('offers those of the platform', (tester) async {
+        for ((String, List<String>) row in [
+          ('android', ['CPU', 'XNNPACK', 'NNAPI']),
+          ('ios', ['CPU', 'XNNPACK', 'Core ML', 'Core ML (NN)']),
+          ('linux', ['CPU', 'XNNPACK']),
+        ]) {
+          recommendSetting = RecommendSetting(operatingSystem: row.$1);
+          await pumpPage(tester, width: 360);
+          DropdownButton<RecCoverBackend> button = tester.widget(find.byType(DropdownButton<RecCoverBackend>));
+          expect(button.items!.map((item) => item.value!.label), row.$2);
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox());
+        }
       });
 
       testWidgets('comparison', (tester) async {

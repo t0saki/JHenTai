@@ -23,6 +23,14 @@ class RecCoverModelMissingException implements Exception {
   String toString() => '$prefix: $path';
 }
 
+/// Nothing can be said about a backend: the app was in the background while it was tested, where the system may stop or refuse anything
+class RecCoverInterruptedException implements Exception {
+  const RecCoverInterruptedException();
+
+  @override
+  String toString() => 'The app left the foreground during the test';
+}
+
 /// The image model
 abstract class RecCoverEncoder {
   /// Makes the model ready. Only the first call does anything, unless that failed. Throws a [RecCoverModelMissingException] or a

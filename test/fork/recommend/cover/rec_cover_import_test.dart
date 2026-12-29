@@ -348,15 +348,48 @@ void main() {
       onCreate = (runtime, encoder) => encoder.onLoad = () => switch (runtime.backend) {
             RecCoverBackend.cpu => null,
             RecCoverBackend.xnnpack => throw const RecCoverBackendUnavailableException(xnnpack, 'not in this build'),
-            RecCoverBackend.nnapi => throw StateError('driver'),
+            _ => throw StateError('driver'),
           };
       recommendSetting.coverThreads.value = 4;
       List<RecCoverBackendResult> results = await branch.compareBackends();
       expect(results.map((result) => (result.backend, result.isAvailable, result.result == null)), [(cpu, true, false), (xnnpack, false, true), (nnapi, true, true)]);
       expect(results.first.result!.cosine, closeTo(1, 1e-6));
       expect([results[1].error, results[2].error], [contains('not in this build'), contains('driver')]);
-      expect(encoders.map((e) => e.runtime), [for (RecCoverBackend backend in RecCoverBackend.values) (backend: backend, threads: 4)]);
+      expect(encoders.map((e) => e.runtime), [for (RecCoverBackend backend in [cpu, xnnpack, nnapi]) (backend: backend, threads: 4)]);
       expect([recommendSetting.coverBackend.value, await problem()], [cpu, null]);
+    });
+
+    test('those of another platform are not offered, and not compared', () async {
+      const List<RecCoverBackend> apple = [cpu, xnnpack, RecCoverBackend.coreMlProgram, RecCoverBackend.coreMlNeuralNetwork];
+      for ((String, List<RecCoverBackend>) row in [
+        ('android', [cpu, xnnpack, nnapi]), ('ios', apple), ('macos', apple), ('linux', [cpu, xnnpack]), ('windows', [cpu, xnnpack]), //
+      ]) {
+        recommendSetting = RecommendSetting(operatingSystem: row.$1);
+        expect(recommendSetting.coverBackendOptions, row.$2);
+        expect((await branch.compareBackends()).map((result) => result.backend), row.$2);
+
+        /// A setting that came from another platform is the CPU
+        for (RecCoverBackend backend in RecCoverBackend.values) {
+          recommendSetting.applyBeanConfig('{"coverBackend": "${backend.name}"}');
+          expect(recommendSetting.coverBackend.value, row.$2.contains(backend) ? backend : cpu, reason: '${row.$1} ${backend.name}');
+        }
+      }
+    });
+
+    test('Core ML is guarded like the others', () async {
+      recommendSetting = RecommendSetting(operatingSystem: 'ios');
+      await addFavorites(3);
+      await branch.selectBackend(RecCoverBackend.coreMlProgram);
+      expect(recommendSetting.coverBackend.value, RecCoverBackend.coreMlProgram);
+      await crash(RecCoverBackend.coreMlProgram);
+      await branch.noteUnfinishedStart();
+      expect([recommendSetting.coverBackend.value, await problem()], [cpu, (backend: RecCoverBackend.coreMlProgram, problem: RecCoverBackendProblem.crashed, isGivenUp: true)]);
+
+      onCreate = (runtime, encoder) => encoder.onLoad = () => runtime.backend == RecCoverBackend.coreMlNeuralNetwork ? throw StateError('') : null;
+      recommendSetting.coverBackend.value = RecCoverBackend.coreMlNeuralNetwork;
+      await run();
+      expect([(await branch.loadStats()).embeddedFavorites, recommendSetting.coverBackend.value], [3, cpu]);
+      expect(await problem(), (backend: RecCoverBackend.coreMlNeuralNetwork, problem: RecCoverBackendProblem.failed, isGivenUp: true));
     });
 
     test('every test is recorded with its backend while it goes on', () async {

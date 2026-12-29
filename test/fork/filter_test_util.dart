@@ -80,6 +80,10 @@ class InMemoryLocalConfigService extends LocalConfigService {
   @override
   Future<String?> read({required ConfigEnum configKey, String subConfigKey = LocalConfigService.defaultSubConfigKey}) async =>
       values[(configKey, subConfigKey)];
+
+  @override
+  Future<bool> delete({required ConfigEnum configKey, String subConfigKey = LocalConfigService.defaultSubConfigKey}) async =>
+      values.remove((configKey, subConfigKey)) != null;
 }
 
 class NoLocalBlockRuleService extends LocalBlockRuleService {

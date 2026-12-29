@@ -47,12 +47,13 @@ class RecCoverModelStore {
   RecCoverModelSpec get builtIn => models.first;
 
   RecCoverModelSpec get active {
-    String? id = recommendSetting.coverModel.value;
-
     /// Before there was that setting, an imported model was in use as long as its file was there. It could only be this one.
-    id ??= mobileNetV4CoverModel.id;
-    return models.where((model) => model.id == id && isInstalled(model)).firstOrNull ?? builtIn;
+    RecCoverModelSpec? chosen = find(recommendSetting.coverModel.value ?? mobileNetV4CoverModel.id);
+    return chosen != null && isInstalled(chosen) ? chosen : builtIn;
   }
+
+  /// Null if there is no such model
+  RecCoverModelSpec? find(String id) => models.where((model) => model.id == id).firstOrNull;
 
   /// The built-in one always counts as installed, even if the app was built without it
   bool isInstalled(RecCoverModelSpec model) => fileOf(model)?.existsSync() ?? true;
@@ -67,23 +68,38 @@ class RecCoverModelStore {
     return models.where((model) => model.origin?.sha256 == hash).firstOrNull;
   }
 
-  /// Where to put a file that isn't checked yet. It must end up in [install] or be deleted.
-  Future<File> createPartialFile(RecCoverModelSpec model, {required bool isDownload}) async {
+  /// Where to put a file that isn't checked yet. It must end up in [install] or be deleted. Each way a model gets here has a file of its own,
+  /// [isTransfer] is the import of all data.
+  Future<File> createPartialFile(RecCoverModelSpec model, {required bool isDownload, bool isTransfer = false}) async {
     await _directory().create(recursive: true);
-    return File('${fileOf(model)!.path}.${isDownload ? 'download' : 'import'}$_partialSuffix');
+    String way = isTransfer
+        ? _transfer
+        : isDownload
+            ? 'download'
+            : 'import';
+    return File('${fileOf(model)!.path}.$way$_partialSuffix');
   }
 
   static const String _partialSuffix = '.part';
+  static const String _transfer = 'transfer';
 
   /// Makes the checked file [partial] the one of [model]. Doesn't change which model is in use.
   Future<void> install(File partial, RecCoverModelSpec model) async {
-    /// The setting may name a model whose file is gone, or none at all
+    await fixActive();
+    await putFile(partial, model);
+  }
+
+  /// Lets the setting name the model that is in use. It may name one whose file is gone, or none at all, and then another one would be in use as
+  /// soon as a file is there.
+  Future<void> fixActive() async {
     String activeId = active.id;
     if (recommendSetting.coverModel.value != activeId) {
       await recommendSetting.saveCoverModel(activeId);
     }
-    await partial.rename(fileOf(model)!.path);
   }
+
+  /// The part of [install] that doesn't touch the settings. Call [fixActive] before.
+  Future<void> putFile(File partial, RecCoverModelSpec model) => partial.rename(fileOf(model)!.path);
 
   Future<void> activate(RecCoverModelSpec model) => recommendSetting.saveCoverModel(model.id);
 
@@ -97,13 +113,15 @@ class RecCoverModelStore {
     }
   }
 
-  /// What an app that ended during a download or an import left behind
-  Future<void> deletePartialFiles() async {
+  /// What an app that ended during a download or an import left behind. With [onlyTransfers] only what the import of all data did, a download may
+  /// be going on.
+  Future<void> deletePartialFiles({bool onlyTransfers = false}) async {
+    String suffix = onlyTransfers ? '.$_transfer$_partialSuffix' : _partialSuffix;
     if (!await _directory().exists()) {
       return;
     }
     await for (FileSystemEntity file in _directory().list()) {
-      if (file is File && (file.path.endsWith(_partialSuffix))) {
+      if (file is File && (file.path.endsWith(suffix))) {
         await file.delete();
       }
     }
