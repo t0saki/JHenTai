@@ -46,7 +46,7 @@ class RecDatabase extends GeneratedDatabase {
   static final RegExp _expression = RegExp(r'\b(CHECK|GENERATED|AS)\b', caseSensitive: false);
 
   /// Throws a [StateError] if there is anything in [database] that no version of this app has created: other tables and indexes, triggers,
-  /// views, virtual tables. Some may be missing, those of a newer version.
+  /// views, virtual tables. Doesn't notice if some are missing.
   ///
   /// How the known ones are defined isn't compared: their rows are copied into tables of this app before anything relies on that. They only must
   /// not contain expressions.
@@ -141,9 +141,15 @@ class RecDatabase extends GeneratedDatabase {
 /// In the directory of the app's main database
 File recDatabaseFile() => File(join(pathService.getVisibleDir().path, 'fork_recommend.sqlite'));
 
-/// Opens a database that came from elsewhere, or one that such a database is going to be attached to, and trusts nothing in it
-QueryExecutor openForeignRecDatabase(File file, {IsolateSetup? isolateSetup}) =>
-    NativeDatabase.createInBackground(file, setup: _prepareForeign, isolateSetup: isolateSetup);
+/// Opens a database that came from elsewhere, or one that such a database is going to be attached to, and trusts nothing in it. With [isReadOnly]
+/// nothing can change it, not even a migration.
+QueryExecutor openForeignRecDatabase(File file, {required bool isReadOnly, IsolateSetup? isolateSetup}) =>
+    NativeDatabase.createInBackground(file, setup: isReadOnly ? _prepareReadOnly : _prepareForeign, isolateSetup: isolateSetup);
+
+void _prepareReadOnly(Database database) {
+  database.execute('PRAGMA query_only = ON');
+  _prepareForeign(database);
+}
 
 /// Before anything else happens with the database, the migration included
 void _prepareForeign(Database database) {

@@ -12,6 +12,11 @@ class RecTransferLimits {
   final int featureSize;
   final int featuresSize;
 
+  /// All values together may be this many times as large as the file they come from, plus [contentSlack]. A file can say much more than it holds:
+  /// by the default value of a column that was added later, or by pages that are used several times. Real ones stay below 1.
+  final int contentRatio;
+  final int contentSlack;
+
   final int kvRows;
 
   /// Of a single value of rec_kv, and of any other table
@@ -24,6 +29,8 @@ class RecTransferLimits {
     this.weights = 1000000,
     this.featureSize = 4096,
     this.featuresSize = 64 << 20,
+    this.contentRatio = 4,
+    this.contentSlack = 1 << 20,
     this.kvRows = 1000,
     this.kvSize = 1 << 20,
     this.valueSize = 1 << 16,

@@ -1014,7 +1014,8 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   }
 
   /// Replaces the data and the settings by those in the file at [path], if it can be used as a whole and [confirm] returns true. Otherwise nothing
-  /// changes. Returns whether it did. Waits for the end of a run. Throws nothing but a [RecTransferException].
+  /// changes. Returns whether it did. The check of the file waits for the end of a run. One that has begun since then is cancelled when the user has
+  /// confirmed, what it does would be replaced anyway. Throws nothing but a [RecTransferException].
   Future<bool> importData(String path, {required Future<bool> Function(RecImportSummary summary) confirm}) async {
     if (_transferStep != null) {
       throw const RecTransferException(RecTransferError.busy);
@@ -1042,6 +1043,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         if (!await confirm(import.summary)) {
           return false;
         }
+        cancel();
         await _exclusively(() async {
           if (_memberId() != member) {
             throw const RecTransferException(RecTransferError.otherAccount, detail: 'logged out meanwhile');
@@ -1092,7 +1094,8 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     } on RecTransferException {
       rethrow;
     } catch (e, s) {
-      Error.throwWithStackTrace(RecTransferException(RecTransferError.other, detail: RecTransfer.describeSafely(e)), s);
+      RecTransferError reason = RecTransfer.isStorageError(e) ? RecTransferError.storage : RecTransferError.other;
+      Error.throwWithStackTrace(RecTransferException(reason, detail: RecTransfer.describeSafely(e)), s);
     } finally {
       _transferStep = null;
       update([statusId]);

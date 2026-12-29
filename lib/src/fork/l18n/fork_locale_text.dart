@@ -140,6 +140,7 @@ class ForkLocaleText {
     'recommendImportNewer': 'This file comes from a newer version of the app. Update the app first',
     'recommendImportDamaged': 'The file is damaged. Nothing was changed',
     'recommendImportOtherAccount': 'The data in this file belongs to another account. Nothing was changed',
+    'recommendTransferStorage': 'Not enough storage space, or the temporary files could not be written. Nothing was changed',
     'recommendTransferModelFailed': 'The cover model %s is damaged or does not work on this device. Nothing was changed',
   };
 
@@ -279,6 +280,7 @@ class ForkLocaleText {
     'recommendImportNewer': '该文件来自更新版本的应用，请先更新应用',
     'recommendImportDamaged': '文件已损坏，未做任何更改',
     'recommendImportOtherAccount': '文件中的数据属于另一个账号，未做任何更改',
+    'recommendTransferStorage': '存储空间不足，或临时文件无法写入，未做任何更改',
     'recommendTransferModelFailed': '封面模型 %s 已损坏或无法在本机上使用，未做任何更改',
   };
 

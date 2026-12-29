@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show ArchiveFile, OutputStream, ZipDecoder, ZipEncoder;
 import 'package:crypto/crypto.dart';
+import 'package:drift/drift.dart' show CouldNotRollBackException, LazyDatabase, QueryExecutor;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -70,11 +71,15 @@ class _FailingLocalConfigService extends InMemoryLocalConfigService {
   /// Null for any
   ConfigEnum? failingKey;
 
-  /// Every write waits for this
+  /// Every write that begins now waits for this
   Future<void>? gate;
+
+  /// How many writes have begun
+  int begun = 0;
 
   @override
   Future<int> write({required ConfigEnum configKey, String subConfigKey = LocalConfigService.defaultSubConfigKey, required String value}) {
+    begun++;
     if (failures > 0 && (failingKey ?? configKey) == configKey) {
       failures--;
       throw FileSystemException('No space left ${++_failed}', '/secret/path');
@@ -88,13 +93,39 @@ class _HookedDao extends RecDao {
   /// Called as the last thing before the live data is committed
   Future<void> Function()? beforeCommit;
 
+  /// Called before anything else can happen after it
+  void Function()? afterCommit;
+
+  /// Called when the database was copied for an export, with the directory of the copy
+  Future<void> Function(Directory directory)? onCopied;
+
   _HookedDao(super.db);
 
   @override
-  Future<void> replaceBy(File file, {Future<void> Function()? beforeCommit}) => super.replaceBy(file, beforeCommit: () async {
-        await beforeCommit?.call();
-        await this.beforeCommit?.call();
-      });
+  Future<void> copyTo(File file) async {
+    await super.copyTo(file);
+    await onCopied?.call(file.parent);
+  }
+
+  /// What a full disk is to SQLite, with a real error
+  Future<void> fill() async {
+    int pages = (await db.customSelect('PRAGMA page_count').getSingle()).data.values.single as int;
+    await db.customSelect('PRAGMA max_page_count = $pages').get();
+    try {
+      await db.customStatement('CREATE TABLE full AS SELECT hex(zeroblob(1000000))');
+    } finally {
+      await db.customSelect('PRAGMA max_page_count = 1000000').get();
+    }
+  }
+
+  @override
+  Future<void> replaceBy(File file, {Future<void> Function()? beforeCommit}) async {
+    await super.replaceBy(file, beforeCommit: () async {
+      await beforeCommit?.call();
+      await this.beforeCommit?.call();
+    });
+    afterCommit?.call();
+  }
 }
 
 /// Everything one installation of the app has. The globals are those of the one that was used last.
@@ -161,13 +192,21 @@ class _Device {
     return next;
   }
 
-  RecTransfer buildTransfer({RecTransferLimits limits = const RecTransferLimits()}) => RecTransfer(
+  RecTransfer buildTransfer({
+    RecTransferLimits limits = const RecTransferLimits(),
+    String operatingSystem = 'linux',
+    QueryExecutor Function(File file, {required bool isReadOnly})? openDatabase,
+  }) =>
+      RecTransfer(
         dao: dao,
         coverBranch: branch,
         tempDirectory: () => temp,
-        openDatabase: (file) => openForeignRecDatabase(file, isolateSetup: useHostSqlite),
+        openDatabase: openDatabase ??
+            (file, {required isReadOnly}) => openForeignRecDatabase(file, isReadOnly: isReadOnly, isolateSetup: useHostSqlite),
         appVersion: () async => '8.0.14+328',
         documentsDirectory: () => documents,
+        systemTempDirectory: () => systemTemp,
+        operatingSystem: operatingSystem,
         limits: limits,
       );
 
@@ -176,6 +215,8 @@ class _Device {
   Future<void> crawl() => RecFeedCrawl(dao: dao, gate: clock.gate(dao), fetchPage: (_, __) async => const FeedPage(rows: [])).crawl(RecFeedConfig.parse(feed!));
 
   Directory get documents => Directory(p.join(root.path, 'documents'));
+
+  Directory get systemTemp => Directory(p.join(root.path, 'system'));
 
   /// With characters that would end a string in SQL
   Directory get temp => Directory(p.join(root.path, "it's temporary"));
@@ -479,13 +520,21 @@ void main() {
       expect([await target.dump(), target.leftovers()], [before, isEmpty]);
     });
 
-    test('an old version of the database is brought to the current one', () async {
+    test('a file of an older version is refused before it is opened, none could export', () async {
       Map<String, Uint8List> entries = withDatabase(await content(), (execute) {
         execute('DROP TABLE rec_cover');
         execute('PRAGMA user_version = 1');
       });
-      expect(await import(zip(withManifest(entries, {'schemaVersion': 1}))), isTrue);
-      expect([await target.dao.countFavorites(), (await target.dump())['rec_cover']], [4, isEmpty]);
+      List<String> opened = [];
+      RecTransfer transfer = target.buildTransfer(openDatabase: (file, {required isReadOnly}) {
+        opened.add(file.path);
+        return openForeignRecDatabase(file, isReadOnly: isReadOnly, isolateSetup: useHostSqlite);
+      });
+      await expectLater(
+        transfer.check(zip(withManifest(entries, {'schemaVersion': 1})), member: 1),
+        throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.damaged, 'schema version'))),
+      );
+      expect([opened, target.leftovers()], [isEmpty, isEmpty]);
     });
 
     test('the order of the columns does not matter', () async {
@@ -745,7 +794,7 @@ void main() {
 
     test('if the settings can not be written before, nothing begins', () {
       return expectUnchanged((file) async {
-        await expectLater(import(file, onConfirm: () => target.config.failures = 1), throwsTransfer(RecTransferError.other));
+        await expectLater(import(file, onConfirm: () => target.config.failures = 1), throwsTransfer(RecTransferError.storage));
 
         /// What the next write does
         target.setting.coverModel.value = testModelId;
@@ -853,6 +902,133 @@ void main() {
       });
     }
 
+    for (ConfigEnum key in [ConfigEnum.recommendSetting, ConfigEnum.searchConfig]) {
+      test('only once: what the user changes after writing ${key.name} failed stays', () async {
+        source.install(importableTestSpec, utf8.encode(importableTestBytes));
+        target.install(importableTestSpec, utf8.encode(importableTestBytes));
+        target.config.failingKey = key;
+        expect(await import(await export(), onConfirm: () => target.config.failures = 1), isTrue);
+        expect(await target.dao.getKvJson(RecKvKeys.pendingImport), key == ConfigEnum.searchConfig ? {'feed': isA<String>()} : contains('setting'));
+        List<Object> state() => [target.setting.retentionDays.value, target.setting.useCovers.value, target.store.active.id];
+        expect(state(), [60, true, testModelId]);
+
+        await target.setting.saveRetentionDays(21);
+        await target.service.setUseCovers(false);
+        await target.service.useCoverModel(importableTestSpec);
+        expect(await target.service.refresh(), RecRunResult.completed);
+        expect([...state(), storedKeyword(), await target.dao.getKv(RecKvKeys.pendingImport)], [21, false, 'imported', 'mine', null]);
+        await target.restart();
+        expect(state(), [21, false, 'imported']);
+
+        /// The next import counts again
+        expect(await import(await export()), isTrue);
+        expect(state(), [60, true, testModelId]);
+      });
+    }
+
+    test('in the same process it is stored later as it is then, also if the user changes nothing', () async {
+      target.config.failingKey = ConfigEnum.recommendSetting;
+      expect(await import(await export(), onConfirm: () => target.config.failures = 1), isTrue);
+      target.setting.retentionDays.value = 21;
+      await target.service.refresh();
+      expect(jsonDecode(target.config.values[(ConfigEnum.recommendSetting, '')]!)['retentionDays'], 21);
+    });
+
+    test('those of another import count, even if the first one was never finished', () async {
+      target.config.failingKey = ConfigEnum.recommendSetting;
+      expect(await import(await export(), onConfirm: () => target.config.failures = 1), isTrue);
+
+      /// The record is gone with the data
+      await target.service.resetAll();
+      await target.setting.saveRetentionDays(21);
+      expect(await import(await export()), isTrue);
+      expect(target.setting.retentionDays.value, 60);
+    });
+
+    test('it is there as soon as the data is, whenever the app ends', () async {
+      late File copy;
+      late String? keyword;
+      target.dao.afterCommit = () {
+        copy = File(p.join(target.root.path, 'live.sqlite')).copySync(p.join(root.path, 'killed.sqlite'));
+        expect(File(p.join(target.root.path, 'live.sqlite-journal')).existsSync(), isFalse);
+        keyword = storedKeyword();
+      };
+      expect(await import(await export()), isTrue);
+
+      RecDao dao = RecDao(RecDatabase(NativeDatabase.createInBackground(copy, isolateSetup: useHostSqlite)));
+      addTearDown(dao.close);
+      expect([await dao.countFavorites(), keyword], [4, 'other']);
+      expect((await dao.getKvJson(RecKvKeys.pendingImport))!.keys, unorderedEquals(['setting', 'feed']));
+    });
+
+    test('also at a start without a login', () async {
+      target.config.failingKey = ConfigEnum.searchConfig;
+      expect(await import(await export(), onConfirm: () => target.config.failures = 1), isTrue);
+      target.member = null;
+      await target.restart();
+      expect([storedKeyword(), await target.dao.getKv(RecKvKeys.pendingImport)], ['mine', null]);
+    });
+
+    test('never twice at a time, which could overwrite a newer feed', () async {
+      target.config.failingKey = ConfigEnum.searchConfig;
+      expect(await import(await export(), onConfirm: () => target.config.failures = 1), isTrue);
+      Completer<void> gate = Completer();
+      target.config
+        ..gate = gate.future
+        ..begun = 0;
+      Future<RecRunResult> run = target.service.refresh();
+      while (target.config.begun == 0) {
+        await Future.delayed(const Duration(milliseconds: 5));
+      }
+      target.config.gate = null;
+      Future<bool> change = target.service.changeFeed(SearchConfig(keyword: 'edited'));
+
+      /// Time enough to be faster than the first one
+      await Future.delayed(const Duration(milliseconds: 300));
+      gate.complete();
+      await run;
+      await change;
+      expect(storedKeyword(), 'edited');
+    });
+
+    test('changes of the feed come one after the other', () async {
+      Completer<void> gate = Completer();
+      target.config
+        ..gate = gate.future
+        ..begun = 0;
+      Future<bool> first = target.service.changeFeed(SearchConfig(keyword: 'a'));
+      while (target.config.begun == 0) {
+        await Future.delayed(const Duration(milliseconds: 5));
+      }
+
+      /// Only the first one is slow
+      target.config.gate = null;
+      Future<bool> second = target.service.changeFeed(SearchConfig(keyword: 'b'));
+      await Future.delayed(const Duration(milliseconds: 300));
+      gate.complete();
+      expect([await first, await second, storedKeyword()], [true, true, 'b']);
+      expect(await target.dao.getKv(RecKvKeys.feedSignature), RecFeedCrawl.signatureOf(SearchConfig(keyword: 'b')));
+    });
+
+    test('a failure blocks nothing that comes later', () async {
+      const Duration limit = Duration(seconds: 10);
+      File file = await export();
+      await expectLater(import(File(p.join(root.path, 'missing.zip'))), throwsTransfer(RecTransferError.other));
+      expect(await target.service.changeFeed(SearchConfig(keyword: 'one')).timeout(limit), isTrue);
+
+      target.config
+        ..failingKey = ConfigEnum.searchConfig
+        ..failures = 1;
+      await expectLater(target.service.changeFeed(SearchConfig(keyword: 'two')), throwsA(isA<FileSystemException>()));
+      expect(await target.service.changeFeed(SearchConfig(keyword: 'three')).timeout(limit), isTrue);
+      expect(storedKeyword(), 'three');
+
+      target.config.failures = 1;
+      await expectLater(target.service.changeFeed(SearchConfig(keyword: 'four')), throwsA(isA<FileSystemException>()));
+      expect(await import(file).timeout(limit), isTrue);
+      expect(storedKeyword(), 'mine');
+    });
+
     test('a refresh finishes it before it asks the site, and does not go on without', () async {
       target.config.failingKey = ConfigEnum.searchConfig;
       expect(await import(await export(), onConfirm: () => target.config.failures = 2), isTrue);
@@ -948,6 +1124,77 @@ void main() {
     });
   });
 
+  group('a full storage is called that', () {
+    Matcher isFull = throwsA(isA<RecTransferException>().having((e) => [e.reason, e.detail], 'reason', [RecTransferError.storage, contains('No space left')]));
+    Matcher isFullToSqlite = throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.storage, 'SQLite 13')));
+
+    /// Everything written to [path] fails like on a full disk
+    void makeFull(String path) => Link(path).createSync('/dev/full');
+
+    /// Calls [action] with the directory of an import, before anything is unpacked into it
+    Timer onDirectory(void Function(Directory directory) action) => Timer.periodic(const Duration(milliseconds: 1), (timer) {
+          for (Directory directory in target.temp.listSync().whereType<Directory>()) {
+            if (p.basename(directory.path).startsWith('fork_recommend_import')) {
+              timer.cancel();
+              action(directory);
+            }
+          }
+        });
+
+    test('when the database is unpacked', () async {
+      File file = await export();
+      Timer timer = onDirectory((directory) => makeFull(p.join(directory.path, 'fork_recommend.sqlite')));
+      await expectLater(import(file), isFull);
+      expect([timer.isActive, confirmed, target.leftovers()], [false, isEmpty, isEmpty]);
+      expect(await import(file), isTrue);
+    });
+
+    test('when a model is unpacked', () async {
+      source.install(_bigSpec, _bigModelBytes);
+      File file = await export(withModels: true);
+      String partial = '${target.store.fileOf(_bigSpec)!.path}.transfer.part';
+      Timer timer = onDirectory((_) {
+        File(partial).parent.createSync(recursive: true);
+        makeFull(partial);
+      });
+      await expectLater(import(file), isFull);
+      expect([timer.isActive, target.store.isInstalled(_bigSpec)], [false, false]);
+    });
+
+    test('when an export copies the database, or writes the file', () async {
+      target.dao.onCopied = (_) => target.dao.fill();
+      await expectLater(target.service.exportData(withModels: false), isFullToSqlite);
+      target.dao.onCopied = (directory) async => makeFull(p.join(directory.path, 'fork_recommend.sqlite.deflated'));
+      await expectLater(target.service.exportData(withModels: false), isFull);
+      target.dao.onCopied = null;
+      expect(target.leftovers(), isEmpty);
+      expect(await target.service.exportData(withModels: false), isA<File>());
+    });
+
+    test('when the data is replaced', () async {
+      File file = await export();
+      Map<String, Object> before = await target.dump();
+      target.dao.beforeCommit = target.dao.fill;
+      await expectLater(import(file), isFullToSqlite);
+      expect(await target.dump(), before);
+    });
+
+    test('but not if something can not be read', () async {
+      Matcher isOther = throwsA(isA<RecTransferException>().having((e) => [e.reason, e.detail], 'reason', [RecTransferError.other, startsWith('File: ')]));
+      File file = await export();
+      File locked = file.copySync(p.join(root.path, 'locked.zip'));
+      expect(Process.runSync('chmod', ['000', locked.path]).exitCode, 0);
+      for (File unreadable in [locked, File(root.path), File(p.join(root.path, 'missing.zip'))]) {
+        await expectLater(import(unreadable), isOther, reason: p.basename(unreadable.path));
+      }
+
+      /// An installed model
+      target.install(_bigSpec, _bigModelBytes);
+      expect(Process.runSync('chmod', ['000', target.store.fileOf(_bigSpec)!.path]).exitCode, 0);
+      await expectLater(target.service.exportData(withModels: true), isOther);
+    });
+  }, skip: Platform.isLinux ? null : 'needs /dev/full and chmod');
+
   test('the pages are told when a transfer begins and when it is over, however it ends', () async {
     List<RecTransferStep?> steps = [];
     target.service.addListenerId(RecommendService.statusId, () => steps.isEmpty || steps.last != target.service.transferStep ? steps.add(target.service.transferStep) : null);
@@ -1025,6 +1272,52 @@ void main() {
       expect([file.existsSync(), imports[1].existsSync()], [false, false]);
       expect(foreign.map((directory) => directory.existsSync()), everyElement(isTrue));
       expect(others.map((file) => file.existsSync()), everyElement(isTrue));
+    });
+
+    test('the copies of the file picker are gone after the start, not when a transfer begins', () async {
+      List<File> android = [create(target.temp, 'file_picker/1/$name'), create(target.temp, 'file_picker/22/$name')];
+      List<File> ios = [create(target.systemTemp, name), create(target.root, 'tmp/$name')];
+      List<File> never = [
+        create(target.temp, 'file_picker/1/renamed.zip'), create(target.temp, 'file_picker/$name'), create(target.temp, 'file_picker/1/a/$name'), //
+        create(target.systemTemp, 'other.zip'), create(target.systemTemp, 'a/$name'), create(target.documents, name),
+      ];
+      List<bool> exist(List<File> files) => files.map((file) => file.existsSync()).toList();
+
+      /// The file that is imported lies there
+      File archive = (await export()).copySync(android.last.path);
+      for (String operatingSystem in ['android', 'ios']) {
+        RecTransfer transfer = target.buildTransfer(operatingSystem: operatingSystem);
+        await transfer.discard(await transfer.check(archive, member: 1));
+        await transfer.export(withModels: false, now: DateTime(2026));
+      }
+      expect([...exist(android), ...exist(ios)], everyElement(isTrue));
+
+      /// A desktop has no such copies, there it would be a file of the user
+      await target.buildTransfer(operatingSystem: 'linux').deleteLeftovers();
+      expect([...exist(android), ...exist(ios)], everyElement(isTrue));
+      await target.buildTransfer(operatingSystem: 'android').deleteLeftovers();
+      expect([exist(android), exist(ios)], [everyElement(isFalse), everyElement(isTrue)]);
+      await target.buildTransfer(operatingSystem: 'ios').deleteLeftovers();
+      expect(exist(ios), everyElement(isFalse));
+      expect(exist(never), everyElement(isTrue));
+    });
+
+    test('are left alone where a link leads to', () async {
+      File kept = create(target.root, 'Downloads/$name');
+      File keptToo = create(target.root, 'Downloads/a/$name');
+      Directory(p.join(target.temp.path, 'share_plus')).deleteSync(recursive: true);
+      for (String directory in ['share_plus', 'file_picker', 'fork_recommend_export_link']) {
+        Link(p.join(target.temp.path, directory)).createSync(kept.parent.path);
+      }
+      RecTransfer transfer = target.buildTransfer(operatingSystem: 'android');
+      await transfer.deleteLeftovers();
+      expect([kept.existsSync(), keptToo.existsSync()], [true, true]);
+
+      /// The directory for temporary files may be one, the files there are those of the app
+      File old = create(target.temp, 'fork_recommend_export_AbC/$name');
+      Link link = Link(p.join(target.root.path, 'link'))..createSync(target.temp.path);
+      await RecTransfer(dao: target.dao, coverBranch: target.branch, tempDirectory: () => Directory(link.path)).deleteLeftovers();
+      expect(old.existsSync(), isFalse);
     });
 
     test('the copy the picker of iOS left in the documents', () async {
@@ -1266,7 +1559,185 @@ void main() {
 
       /// The number of cells
       damaged[(page - 1) * pageSize + 4] ^= 1;
-      await expectRefused(zip({...entries, 'fork_recommend.sqlite': damaged}), RecTransferError.damaged);
+      File file = zip({...entries, 'fork_recommend.sqlite': damaged});
+      await expectRefused(file, RecTransferError.damaged);
+
+      /// The limits come first, the check of the structure may take long with something larger
+      Matcher throwsDetail(String detail) => throwsA(isA<RecTransferException>().having((e) => e.detail, 'detail', detail));
+      await expectLater(target.buildTransfer().check(file, member: 1), throwsDetail('structure of the database'));
+      await expectLater(target.buildTransfer(limits: const RecTransferLimits(rows: 4)).check(file, member: 1), throwsDetail('size'));
+    });
+
+    group('may lead to the same pages again and again:', () {
+      /// A page of a table that leads to [children]
+      Uint8List interiorPage(List<int> children, {required int pageSize, int start = 0}) {
+        Uint8List page = Uint8List(pageSize);
+        ByteData data = ByteData.sublistView(page);
+        int content = pageSize;
+        for (int i = 0; i < children.length - 1; i++) {
+          content -= 5;
+          data
+            ..setUint32(content, children[i])
+            ..setUint8(content + 4, 1)
+            ..setUint16(start + 12 + 2 * i, content);
+        }
+        data
+          ..setUint8(start, 5)
+          ..setUint16(start + 3, children.length - 1)
+          ..setUint16(start + 5, content)
+          ..setUint32(start + 8, children.last);
+        return page;
+      }
+
+      /// [database] with [pages] behind its own
+      Uint8List append(Uint8List database, List<Uint8List> pages) {
+        Uint8List result = Uint8List.fromList([...database, for (Uint8List page in pages) ...page]);
+        int pageSize = pages.first.length;
+        ByteData.sublistView(result).setUint32(28, result.length ~/ pageSize);
+        return result;
+      }
+
+      /// 500^12 ways to the page [target], the first page of which gets the number [first]
+      List<Uint8List> levels(int target, {required int first, required int pageSize}) =>
+          [for (int i = 0; i < 12; i++) interiorPage(List.filled(500, i == 0 ? target : first + i - 1), pageSize: pageSize)];
+
+      ({int page, int pageSize}) rootOf(String name) {
+        Database database = sqlite3.open(p.join(root.path, 'changed.sqlite'));
+        int page = database.select('SELECT rootpage FROM sqlite_master WHERE name = ?', [name]).single['rootpage'] as int;
+        int pageSize = database.select('PRAGMA page_size').single['page_size'] as int;
+        database.dispose();
+        return (page: page, pageSize: pageSize);
+      }
+
+      Future<void> expectRefusedAtOnce(Uint8List database, String detail) async {
+        File file = zip({...entries, 'fork_recommend.sqlite': database});
+        await expectLater(
+          target.buildTransfer(limits: const RecTransferLimits(rows: 10000)).check(file, member: 1).timeout(const Duration(seconds: 20)),
+          throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.damaged, detail))),
+        );
+      }
+
+      test('a table', () async {
+        Uint8List database = withDatabase(entries, (_) {})['fork_recommend.sqlite']!;
+        (int, int) table = (rootOf('rec_hh').page, rootOf('rec_hh').pageSize);
+        int pageSize = table.$2;
+        int start = (table.$1 - 1) * pageSize;
+
+        /// The rows get another page, the root leads to it
+        int rows = database.length ~/ pageSize + 1;
+        Uint8List result = append(database, [Uint8List.sublistView(database, start, start + pageSize), ...levels(rows, first: rows + 1, pageSize: pageSize)]);
+        result.setAll(start, interiorPage(List.filled(500, rows + 12), pageSize: pageSize));
+        await expectRefusedAtOnce(result, 'size');
+      });
+
+      test('the list of the tables, which SQLite reads when it opens the file', () async {
+        /// A page with a row SQLite accepts any number of times: that of an index it has made itself
+        Uint8List withRow = withDatabase(entries, (execute) {
+          execute('CREATE TABLE x (type TEXT, name TEXT, tbl_name TEXT, rootpage INTEGER, sql TEXT)');
+          execute("INSERT INTO x SELECT * FROM sqlite_master WHERE name = 'sqlite_autoindex_rec_kv_1'");
+        })['fork_recommend.sqlite']!;
+        ({int page, int pageSize}) x = rootOf('x');
+        int pageSize = x.pageSize;
+        Uint8List row = withRow.sublist((x.page - 1) * pageSize, x.page * pageSize);
+
+        /// The real list moves to a page of its own, where nothing is in front of it
+        Uint8List database = entries['fork_recommend.sqlite']!;
+        ByteData first = ByteData.sublistView(database, 0, pageSize);
+        int count = first.getUint16(103);
+        int content = first.getUint16(105);
+        Uint8List list = Uint8List(pageSize)
+          ..setAll(0, database.sublist(100, 108 + 2 * count))
+          ..setAll(content, database.sublist(content, pageSize));
+        int number = database.length ~/ pageSize + 1;
+        Uint8List result = append(database, [list, row, ...levels(number + 1, first: number + 2, pageSize: pageSize)]);
+        result.setRange(100, pageSize, interiorPage([number, number + 13], pageSize: pageSize, start: 100), 100);
+        await expectRefusedAtOnce(result, 'not a database of the recommender');
+      });
+    });
+
+    test('may not say much more than it holds', () async {
+      /// Rows from before a column was added have its default value, which is stored once. Its length lets nearly all of the definition go to
+      /// other pages, so that the list of tables still has a single one.
+      File file = zip(withDatabase(entries, (execute) {
+        execute('DROP TABLE rec_hh');
+        execute('CREATE TABLE rec_hh (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL)');
+        execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO rec_hh SELECT i, 1 FROM n');
+        execute("ALTER TABLE rec_hh ADD COLUMN resolution TEXT NOT NULL DEFAULT '${'x' * 61780}'");
+      }));
+      await expectLater(
+        target.buildTransfer().check(file, member: 1),
+        throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.damaged, 'size'))),
+      );
+
+      Database database = sqlite3.open(p.join(root.path, 'changed.sqlite'));
+      int total = 0;
+      for (String table in RecDatabase.tables) {
+        for (Row column in database.select('PRAGMA table_info($table)')) {
+          total += database.select('SELECT COALESCE(SUM(octet_length(${column['name']})), 0) AS n FROM $table').single['n'] as int;
+        }
+      }
+      database.dispose();
+      int size = File(p.join(root.path, 'changed.sqlite')).lengthSync();
+      expect(total, greaterThan(6000000));
+      for ((RecTransferLimits, Object) row in [
+        (RecTransferLimits(contentRatio: 0, contentSlack: total), completes),
+        (RecTransferLimits(contentRatio: 0, contentSlack: total - 1), throwsTransfer(RecTransferError.damaged)),
+        (RecTransferLimits(contentRatio: 1, contentSlack: total - size), completes),
+        (RecTransferLimits(contentRatio: 1, contentSlack: total - size - 1), throwsTransfer(RecTransferError.damaged)),
+      ]) {
+        RecTransfer transfer = target.buildTransfer(limits: row.$1);
+        await expectLater(transfer.check(file, member: 1).then(transfer.discard), row.$2);
+      }
+    });
+
+    group('is not called damaged if the storage is full:', () {
+      File file() => zip(withDatabase(entries, (execute) => execute(
+          "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO rec_favorite (gid, token, seq) SELECT 90000 + i, 'abcdefghij', i FROM n")));
+
+      /// The staging database is the only one that is written
+      RecTransfer build(QueryExecutor Function(File file) openStaging) => target.buildTransfer(
+            openDatabase: (file, {required isReadOnly}) =>
+                isReadOnly ? openForeignRecDatabase(file, isReadOnly: true, isolateSetup: useHostSqlite) : openStaging(file),
+          );
+
+      test('SQLite has no more pages', () async {
+        RecTransfer transfer = build((file) => NativeDatabase.createInBackground(file, setup: _limitPages, isolateSetup: useHostSqlite));
+        await expectLater(
+          transfer.check(file(), member: 1),
+          throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.storage, 'SQLite 13'))),
+        );
+        expect(target.leftovers(), isEmpty);
+      });
+
+      test('every error that means it, and no other', () async {
+        Object rolledBack(Object cause) => CouldNotRollBackException(cause, StackTrace.current, SqliteException(1, 'no transaction is active'));
+        for ((Object, RecTransferError) row in [
+          (SqliteException(13, 'x'), RecTransferError.storage),
+          (SqliteException(10 | (3 << 8), 'x'), RecTransferError.storage),
+          (rolledBack(SqliteException(13, 'x')), RecTransferError.storage),
+          (rolledBack(const FileSystemException('x')), RecTransferError.storage),
+          (const FileSystemException('x', '/secret'), RecTransferError.storage),
+          (rolledBack(SqliteException(11, 'x')), RecTransferError.damaged),
+          (SqliteException(19, 'x'), RecTransferError.damaged),
+          (StateError('x'), RecTransferError.damaged),
+        ]) {
+          RecTransfer transfer = build((_) => LazyDatabase(() => throw row.$1));
+          await expectLater(transfer.check(zip(entries), member: 1), throwsTransfer(row.$2), reason: '${row.$1.runtimeType}');
+        }
+      });
+    });
+
+    test('is read without keeping the app from doing anything else', () async {
+      int rows = 0;
+      int? turn;
+      await target.dao.readAll('rec_gallery', (_) {
+        if (++rows == 1) {
+          Timer.run(() => turn = rows);
+        }
+        Stopwatch slow = Stopwatch()..start();
+        while (slow.elapsedMilliseconds < 5) {}
+      });
+      expect([rows, turn], [5, inInclusiveRange(1, 4)]);
     });
 
     test('must have values the app can read', () async {
@@ -1278,7 +1749,7 @@ void main() {
         ('model_meta', '{"version": 1, ${meta.replaceFirst('1', '99999999999999')}}'),
         ('model_version', 'x'), ('fav_full_seq', 'x'), ('fav_changes', ''), ('feed_high_water', '1.5'), ('member_id', 'me'), ('cover_head_version', 'x'),
         ('last_refresh_at', '99999999999999'), ('fav_full_done_at', '-1'),
-        ('fav_full_order', 'random'), ('creator_crawled', '[]'),
+        ('fav_full_order', 'random'), ('creator_crawled', '[]'), ('creator_crawled', '{"x": [[]]}'), ('creator_crawled', '{"x": "1"}'), ('creator_crawled', '{"x": null}'),
         ('cover_head_meta', '{}'), ('cover_head_meta', '{"model": 5}'), ('cover_head_meta', '{"model": "$testModelId"}'), ('cover_head_meta', '{"model": "unknown"}'),
         ('cover_head_meta', '{"model": "$testModelId", "version": 1, "trainedAt": 99999999999999, $headMeta}'),
         ('cover_head_vectors', '?'), ('cover_head_vectors', 'AAAA'), for (double x in [double.nan, double.infinity])
@@ -1365,10 +1836,14 @@ void main() {
 
     test('is opened without trust', () async {
       File file = File(p.join(root.path, 'foreign.sqlite'))..writeAsBytesSync(entries['fork_recommend.sqlite']!);
-      RecDatabase database = RecDatabase(openForeignRecDatabase(file, isolateSetup: useHostSqlite));
-      Future<Object?> pragma(String name) async => (await database.customSelect('PRAGMA $name').getSingle()).data.values.single;
-      expect([await pragma('trusted_schema'), await pragma('cell_size_check')], [0, 1]);
-      await database.close();
+      for (bool isReadOnly in [true, false]) {
+        RecDatabase database = RecDatabase(openForeignRecDatabase(file, isReadOnly: isReadOnly, isolateSetup: useHostSqlite));
+        Future<Object?> pragma(String name) async => (await database.customSelect('PRAGMA $name').getSingle()).data.values.single;
+        expect([await pragma('trusted_schema'), await pragma('cell_size_check'), await pragma('query_only')], [0, 1, isReadOnly ? 1 : 0]);
+        Future<void> write = database.customStatement("UPDATE rec_hh SET resolution = 'x'");
+        await (isReadOnly ? expectLater(write, throwsA(anything)) : write);
+        await database.close();
+      }
     });
   });
 
@@ -1399,20 +1874,44 @@ void main() {
       expect([await result, await target.dao.countFavorites()], [true, 4]);
     });
 
-    test('one that began while the user was asked is waited for as well', () async {
+    test('one that began while the user was asked is cancelled, and a new feed does not wait for it', () async {
       File file = await export();
       late Future<RecRunResult> run;
       Future<bool> result = import(file, onConfirm: () async {
         run = target.service.refresh();
         await requested.future;
+
+        /// The answer to this request is still waited for, but there is no end after it
+        target.fetchFavorites = () => Completer<FavoritePage>().future;
+        Timer(const Duration(milliseconds: 100), () => page.complete(FavoritePage(
+              rows: [for (int gid in [1, 2]) (gid: gid, token: 't', favcat: 0, favedAt: null)],
+              nextCursor: '2',
+            )));
       });
+      while (confirmed.isEmpty) {
+        await Future.delayed(const Duration(milliseconds: 5));
+      }
       await requested.future;
-      await Future.delayed(const Duration(milliseconds: 200));
-      expect([confirmed.length, await target.dao.countFavorites()], [1, 5]);
-      target.service.cancel();
+      await Future.delayed(const Duration(milliseconds: 50));
+      Future<bool> change = target.service.changeFeed(SearchConfig(keyword: 'edited'));
+      const Duration limit = Duration(seconds: 10);
+      expect(await run.timeout(limit), RecRunResult.cancelled);
+      expect([await result.timeout(limit), await change.timeout(limit)], [true, true]);
+      expect([await target.dao.countFavorites(), RecFeedConfig.parse(target.feed!).keyword], [4, 'edited']);
+    });
+
+    test('one that began while the user was asked goes on if the user does not want the import', () async {
+      File file = await export();
+      late Future<RecRunResult> run;
+      expect(
+        await import(file, isConfirmed: false, onConfirm: () async {
+          run = target.service.refresh();
+          await requested.future;
+        }),
+        isFalse,
+      );
       page.complete(const FavoritePage(rows: [], nextCursor: null));
-      await run;
-      expect([await result, await target.dao.countFavorites()], [true, 4]);
+      expect(await run, RecRunResult.completed);
     });
 
     test('an export does not wait', () async {
@@ -1425,3 +1924,5 @@ void main() {
     });
   });
 }
+
+void _limitPages(Database database) => database.execute('PRAGMA max_page_count = 60');

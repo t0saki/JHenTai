@@ -27,7 +27,9 @@ class _FakeFilePicker extends FilePicker {
   /// The answer waits for this
   final Future<void>? answer;
 
-  _FakeFilePicker(this.path, this.calls, {this.answer});
+  final Object? error;
+
+  _FakeFilePicker(this.path, this.calls, {this.answer, this.error});
 
   @override
   Future<FilePickerResult?> pickFiles({
@@ -47,6 +49,9 @@ class _FakeFilePicker extends FilePicker {
     if (answer != null) {
       calls.add('pickFiles');
       await answer;
+    }
+    if (error != null) {
+      throw error!;
     }
     return path == null ? null : FilePickerResult([PlatformFile(name: 'model.onnx', size: 1, path: path)]);
   }
@@ -358,6 +363,22 @@ void main() {
       await settle(tester);
       await tap(tester, '导入文件');
       expect(service.calls, ['pickFiles', 'pickFiles']);
+
+      /// It works again, also after an error
+      FilePicker.platform = _FakeFilePicker(null, service.calls, answer: Future.value(), error: StateError('x'));
+      await tap(tester, '导入文件');
+      await tap(tester, '导入文件');
+      expect(service.calls, hasLength(4));
+    });
+
+    testWidgets('leaving the app during a test is said in plain words', (tester) async {
+      service.coverModelStates[1] = RecCoverModelState.installed;
+      service.coverError = const RecCoverInterruptedException();
+      await pumpPage(tester);
+      await tap(tester, '封面模型');
+      await tap(tester, '使用');
+      expect(find.textContaining('测试期间应用切到了后台'), findsOneWidget);
+      expect(find.textContaining('foreground'), findsNothing);
     });
 
     testWidgets('results of another model are gone when an import has changed it', (tester) async {

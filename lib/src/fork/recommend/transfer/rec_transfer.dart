@@ -4,7 +4,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart' show ArchiveFile, InputFileStream, ZipFileEncoder, getCrc32;
-import 'package:drift/drift.dart' show QueryExecutor;
+import 'package:drift/drift.dart' show CouldNotRollBackException, QueryExecutor;
 import 'package:drift/isolate.dart' show DriftRemoteException;
 import 'package:drift/native.dart' show SqliteException;
 import 'package:intl/intl.dart';
@@ -45,6 +45,9 @@ enum RecTransferError {
 
   /// A cover model isn't the expected file or doesn't work on this device
   modelFailed,
+
+  /// There is no room for the temporary files, or they can't be written
+  storage,
   other,
 }
 
@@ -135,26 +138,35 @@ class RecTransfer {
   final RecDao _dao;
   final RecCoverBranch _coverBranch;
   final Directory Function() _tempDirectory;
-  final QueryExecutor Function(File file) _openDatabase;
+  final QueryExecutor Function(File file, {required bool isReadOnly}) _openDatabase;
   final Future<String> Function() _appVersion;
 
   final Directory? Function() _documentsDirectory;
+  final Directory Function() _systemTempDirectory;
+  final String _operatingSystem;
   final RecTransferLimits limits;
+
+  /// Whether the settings of the record under [RecKvKeys.pendingImport] are already those in use, but not stored yet
+  bool _areSettingsApplied = false;
 
   RecTransfer({
     required RecDao dao,
     required RecCoverBranch coverBranch,
     Directory Function()? tempDirectory,
-    QueryExecutor Function(File file)? openDatabase,
+    QueryExecutor Function(File file, {required bool isReadOnly})? openDatabase,
     Future<String> Function()? appVersion,
     Directory? Function()? documentsDirectory,
+    Directory Function()? systemTempDirectory,
+    String? operatingSystem,
     this.limits = const RecTransferLimits(),
   })  : _dao = dao,
         _coverBranch = coverBranch,
         _tempDirectory = tempDirectory ?? (() => pathService.tempDir),
         _openDatabase = openDatabase ?? openForeignRecDatabase,
         _appVersion = appVersion ?? _readAppVersion,
-        _documentsDirectory = documentsDirectory ?? (() => pathService.appDocDir);
+        _documentsDirectory = documentsDirectory ?? (() => pathService.appDocDir),
+        _systemTempDirectory = systemTempDirectory ?? (() => Directory.systemTemp),
+        _operatingSystem = operatingSystem ?? Platform.operatingSystem;
 
   RecCoverModelStore get _store => _coverBranch.models;
 
@@ -168,10 +180,34 @@ class RecTransfer {
     return '${info.version}+${info.buildNumber}';
   }
 
-  /// Also the exported files: who they were shared with may read them for a while, so nobody else deletes them. Never throws.
+  /// Also the exported files: who they were shared with may read them for a while, so nobody else deletes them. Never throws. Only for the start
+  /// of the app, later the copies of the file picker may be in use.
   Future<void> deleteLeftovers() async {
     await _deleteOldExports();
     await _deleteOldImports();
+    await _deletePickedCopies();
+  }
+
+  /// The file picker of a phone makes a copy, which is deleted after the import unless the app ends before. Not if the user has renamed the file:
+  /// then nothing says that it is an export.
+  Future<void> _deletePickedCopies() async {
+    bool isExport(FileSystemEntity entity) => entity is File && isExportName(basename(entity.path));
+
+    if (_operatingSystem == 'android') {
+      /// Each one in a directory of its own
+      await _forEach(() => Directory(join(_tempDirectory().path, 'file_picker')), (entity) async {
+        if (entity is Directory) {
+          await _deleteEach(() => entity, isExport);
+        }
+      });
+    } else if (_operatingSystem == 'ios') {
+      /// The same directory by two ways, see [RecPickedFiles.directories]
+      await _deleteEach(_systemTempDirectory, isExport);
+      Directory? documents = _documentsDirectory();
+      if (documents != null) {
+        await _deleteEach(() => Directory(join(documents.parent.path, 'tmp')), isExport);
+      }
+    }
   }
 
   Future<void> _deleteOldImports() async {
@@ -191,20 +227,28 @@ class RecTransfer {
   }
 
   /// What can't be deleted doesn't matter to the others, nor to who wants to start something new: it may belong to another user
-  static Future<void> _deleteEach(Directory Function() parent, bool Function(FileSystemEntity entity) isOld) async {
+  Future<void> _deleteEach(Directory Function() parent, bool Function(FileSystemEntity entity) isOld) {
+    return _forEach(parent, (entity) async {
+      if (isOld(entity)) {
+        try {
+          await entity.delete(recursive: true);
+        } catch (e) {
+          log.debug('Delete an old temporary file failed: ${describeSafely(e)}');
+        }
+      }
+    });
+  }
+
+  /// Nothing if [parent] is a link: it may lead to files the user keeps. Only the directory for temporary files itself may be one, this app puts
+  /// its files there as well.
+  Future<void> _forEach(Directory Function() parent, Future<void> Function(FileSystemEntity entity) action) async {
     try {
       Directory directory = parent();
-      if (!await directory.exists()) {
+      if (!await directory.exists() || (directory.path != _tempDirectory().path && await FileSystemEntity.isLink(directory.path))) {
         return;
       }
       for (FileSystemEntity entity in await directory.list(followLinks: false).toList()) {
-        if (isOld(entity)) {
-          try {
-            await entity.delete(recursive: true);
-          } catch (e) {
-            log.debug('Delete an old temporary file failed: ${describeSafely(e)}');
-          }
-        }
+        await action(entity);
       }
     } catch (e) {
       log.warning('Look for old temporary files failed', describeSafely(e));
@@ -253,10 +297,7 @@ class RecTransfer {
     try {
       List<RecCoverModelSpec> models = withModels ? installedModels : const [];
       for (RecCoverModelSpec model in models) {
-        /// The import would refuse the whole file because of it
-        if ((await _store.identify(_store.fileOf(model)!))?.id != model.id) {
-          throw RecTransferException(RecTransferError.modelFailed, model: model.id, detail: 'the installed file is damaged');
-        }
+        await _checkInstalled(model);
       }
 
       String database = join(work.path, databaseEntry);
@@ -290,6 +331,20 @@ class RecTransfer {
       return await File(archive).rename(join(directory.path, basename(archive)));
     } finally {
       await _deleteDirectory(work);
+    }
+  }
+
+  /// The import would refuse the whole file because of a damaged one
+  Future<void> _checkInstalled(RecCoverModelSpec model) async {
+    RecCoverModelSpec? found;
+    try {
+      found = await _store.identify(_store.fileOf(model)!);
+    } on FileSystemException catch (e) {
+      /// It is only read
+      throw RecTransferException(RecTransferError.other, detail: describeSafely(e));
+    }
+    if (found?.id != model.id) {
+      throw RecTransferException(RecTransferError.modelFailed, model: model.id, detail: 'the installed file is damaged');
     }
   }
 
@@ -513,24 +568,31 @@ class RecTransfer {
   /// same query could find other rows than a copy takes, by another collation or a manipulated index. [foreign] is deleted.
   Future<({int favorites, List<({String model, int count})> covers})> _checkDatabase(File foreign, File staging, {required int member}) async {
     int? schemaVersion = await _readSchemaVersion(foreign);
-    if (schemaVersion != null && schemaVersion > RecDatabase.currentVersion) {
+    if (schemaVersion == null) {
+      throw const RecTransferException(RecTransferError.damaged, detail: 'not a database of the recommender');
+    }
+    if (schemaVersion > RecDatabase.currentVersion) {
       throw RecTransferException(RecTransferError.newerVersion, detail: 'schema $schemaVersion');
     }
-    if (schemaVersion == null || schemaVersion < 1) {
-      throw const RecTransferException(RecTransferError.damaged, detail: 'not a database of the recommender');
+
+    /// No older version could export, 2 is the first one. Once there is a version 3, files of version 2 have to be accepted here: never bring the
+    /// file itself up to date, which would work with its values before they are checked, but copy its tables and do it in [staging].
+    if (schemaVersion < RecDatabase.currentVersion) {
+      throw const RecTransferException(RecTransferError.damaged, detail: 'schema version');
     }
 
     void require(bool condition, String what) => condition ? null : throw RecDataException(what);
     try {
-      /// The first query checks the schema and brings it to the current version
-      await _useDatabase(foreign, (dao) async {
+      /// The first query checks the schema
+      int fileSize = await foreign.length();
+      await _useDatabase(foreign, isReadOnly: true, (dao) async {
         require(await dao.hasColumnsOf(_dao), 'columns');
 
         /// Before anything that loads values
-        require(await dao.isWithin(limits), 'size');
+        require(await dao.isWithin(limits, fileSize: fileSize), 'size');
         require(await dao.isIntact(), 'structure of the database');
       });
-      return await _useDatabase(staging, (dao) async {
+      return await _useDatabase(staging, isReadOnly: false, (dao) async {
         await dao.replaceBy(foreign);
         await foreign.delete();
         await checkRecData(dao, models: _store.models);
@@ -545,12 +607,24 @@ class RecTransfer {
     } on RecTransferException {
       rethrow;
     } catch (e) {
-      throw RecTransferException(RecTransferError.damaged, detail: e is RecDataException ? e.message : describeSafely(e));
+      throw RecTransferException(
+        isStorageError(e) ? RecTransferError.storage : RecTransferError.damaged,
+        detail: e is RecDataException ? e.message : describeSafely(e),
+      );
     }
   }
 
-  Future<T> _useDatabase<T>(File file, Future<T> Function(RecDao dao) action) async {
-    RecDao dao = RecDao(RecDatabase(_openDatabase(file)));
+  /// Whether [e] says that there is no room for something, or that it can't be written. What is only read has errors of its own, see
+  /// [RecZipReadException] and [_checkInstalled].
+  static bool isStorageError(Object e) {
+    Object cause = _causeOf(e);
+    const int ioError = 10;
+    const int full = 13;
+    return cause is FileSystemException || (cause is SqliteException && (cause.resultCode == ioError || cause.resultCode == full));
+  }
+
+  Future<T> _useDatabase<T>(File file, Future<T> Function(RecDao dao) action, {required bool isReadOnly}) async {
+    RecDao dao = RecDao(RecDatabase(_openDatabase(file, isReadOnly: isReadOnly)));
     try {
       return await action(dao);
     } finally {
@@ -558,16 +632,24 @@ class RecTransfer {
     }
   }
 
-  /// What `PRAGMA user_version` returns. Read from the header, because opening the database would already convert it. Null if it isn't one.
+  /// What `PRAGMA user_version` returns, read from the header: nothing is known about the file yet. Null if it isn't a database of this app.
   static Future<int?> _readSchemaVersion(File file) async {
-    const int position = 60;
+    const int versionPosition = 60;
+
+    /// Type of the first page, which holds the list of tables. If that isn't all of it, the page leads to others, and those may lead to each other:
+    /// SQLite reads the list when it opens the file and would never come to an end. The real one is less than half a page long.
+    const int pageTypePosition = 100;
+    const int leaf = 0x0d;
+
     BytesBuilder header = BytesBuilder();
-    await for (List<int> bytes in file.openRead(0, position + 4)) {
+    await for (List<int> bytes in file.openRead(0, pageTypePosition + 1)) {
       header.add(bytes);
     }
     Uint8List bytes = header.takeBytes();
-    bool isDatabase = bytes.length == position + 4 && latin1.decode(bytes.sublist(0, 16)) == 'SQLite format 3\x00';
-    return isDatabase ? ByteData.sublistView(bytes).getInt32(position) : null;
+    bool isDatabase = bytes.length == pageTypePosition + 1 &&
+        latin1.decode(bytes.sublist(0, 16)) == 'SQLite format 3\x00' &&
+        bytes[pageTypePosition] == leaf;
+    return isDatabase ? ByteData.sublistView(bytes).getInt32(versionPosition) : null;
   }
 
   Future<void> _checkModel(File archive, RecCoverModelSpec model, File target) async {
@@ -576,7 +658,7 @@ class RecTransfer {
       await _coverBranch.verifyModel(model, target);
     } catch (e) {
       throw RecTransferException(
-        RecTransferError.modelFailed,
+        isStorageError(e) ? RecTransferError.storage : RecTransferError.modelFailed,
         model: model.id,
         detail: e is RecCoverInstallException || e is RecZipException ? '$e' : describeSafely(e),
       );
@@ -622,6 +704,7 @@ class RecTransfer {
       rethrow;
     }
 
+    _areSettingsApplied = false;
     try {
       await finishImport();
     } catch (e, s) {
@@ -631,28 +714,43 @@ class RecTransfer {
 
   /// Applies the settings and the feed of an import whose data is already here, if that wasn't done yet because the app ended or it failed.
   /// Returns whether there was one. The data must not be used before that: with another feed, a crawl would delete the candidates.
+  ///
+  /// The settings are applied only once, however often this has to be repeated: the user may have changed them meanwhile.
   Future<bool> finishImport() async {
     if (await _dao.getKv(RecKvKeys.pendingImport) == null) {
       return false;
     }
-    RecommendSetting setting = RecommendSetting();
+
+    /// Null if they are already stored
+    RecommendSetting? setting;
     SearchConfig feed;
+    String feedText;
     try {
       Map<String, dynamic> record = (await _dao.getKvJson(RecKvKeys.pendingImport))!;
-      setting.applyBeanConfig(record['setting'] as String);
-      feed = RecFeedConfig.parse(record['feed'] as String);
+      feedText = record['feed'] as String;
+      feed = RecFeedConfig.parse(feedText);
+      String? settingText = record['setting'] as String?;
+      setting = settingText == null ? null : (RecommendSetting()..applyBeanConfig(settingText));
     } catch (e, s) {
       /// It won't get better
       log.error('The record of an import is damaged', describeSafely(e), s);
       await _dao.deleteKv(RecKvKeys.pendingImport);
+      _areSettingsApplied = false;
       return false;
     }
 
-    /// Those of now, the user or a crash may have changed them since the import
-    setting.coverBackend.value = recommendSetting.coverBackend.value;
-    setting.coverThreads.value = recommendSetting.coverThreads.value;
-    recommendSetting.applyBeanConfig(setting.toConfigString());
-    await recommendSetting.saveBeanConfig();
+    if (setting != null) {
+      if (!_areSettingsApplied) {
+        /// Those of now, the user or a crash may have changed them since the import
+        setting.coverBackend.value = recommendSetting.coverBackend.value;
+        setting.coverThreads.value = recommendSetting.coverThreads.value;
+        recommendSetting.applyBeanConfig(setting.toConfigString());
+        _areSettingsApplied = true;
+      }
+      await recommendSetting.saveBeanConfig();
+      await _dao.setKvJson(RecKvKeys.pendingImport, {'feed': feedText});
+      _areSettingsApplied = false;
+    }
 
     /// Not a change of the feed: the data that is here belongs to it
     await RecFeedConfig.write(feed);
@@ -692,9 +790,16 @@ class RecTransfer {
     }
   }
 
+  /// The error itself, without what drift wraps it in: that of its isolate, and that a transaction was already rolled back, eg: by a full disk
+  static Object _causeOf(Object e) => switch (e) {
+        DriftRemoteException(:Object remoteCause) => _causeOf(remoteCause),
+        CouldNotRollBackException(:Object cause) => _causeOf(cause),
+        _ => e,
+      };
+
   /// Without paths, and without the text of SQLite, which may quote the file
   static String describeSafely(Object e) {
-    Object cause = e is DriftRemoteException ? e.remoteCause : e;
+    Object cause = e is RecZipReadException ? e.cause : _causeOf(e);
     return cause is SqliteException ? 'SQLite ${cause.extendedResultCode}' : RecCoverDownloader.describeSafely(cause);
   }
 }

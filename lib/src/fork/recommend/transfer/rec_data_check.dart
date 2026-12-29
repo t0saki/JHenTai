@@ -77,6 +77,10 @@ Future<void> checkRecData(RecDao foreign, {required List<RecCoverModelSpec> mode
   for (String key in _objectKeys) {
     require(await foreign.getKv(key) == null || await foreign.getKvJson(key) != null, key);
   }
+
+  /// See [RecFeedCrawl.pickCreators]. All of it is written again with every crawl, which fails with something deeply nested.
+  Map<String, dynamic>? crawled = await foreign.getKvJson(RecKvKeys.creatorCrawled);
+  require(crawled == null || crawled.values.every((time) => time is int), RecKvKeys.creatorCrawled);
   for (String key in [RecKvKeys.favFullDoneAt, RecKvKeys.lastRefreshAt]) {
     require(_isTime(await foreign.getKvInt(key) ?? 0), key);
   }

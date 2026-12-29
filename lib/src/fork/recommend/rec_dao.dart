@@ -775,22 +775,41 @@ class RecDao {
     return true;
   }
 
-  /// Whether there is no more in any table than [limits] allow. Never loads a value, however large it is, and asks no index, which may say
-  /// something else than the table.
-  Future<bool> isWithin(RecTransferLimits limits) async {
+  /// Whether there is no more in any table than [limits] allow, for a database whose file has [fileSize] bytes. Never loads a value, however large
+  /// it is, and asks no index, which may say something else than the table.
+  ///
+  /// Each table is only read up to the first row that is too much. Nothing is known about the structure of the file yet: with pages that lead to
+  /// the same pages again and again, a table has no end.
+  Future<bool> isWithin(RecTransferLimits limits, {required int fileSize}) async {
+    int total = 0;
     for (String table in RecDatabase.tables) {
       (int rows, int size) allowed = switch (table) {
         'rec_kv' => (limits.kvRows, limits.kvSize),
         'rec_weight' => (limits.weights, limits.featureSize),
         _ => (limits.rows, limits.valueSize),
       };
-      String largest = (await _columnsOf(table)).map((column) => 'COALESCE(MAX(octet_length(${column.name})), 0)').join(', ');
-      Map<String, Object?> row = (await _select('SELECT COUNT(*) AS n, MAX($largest, 0) AS largest FROM $table NOT INDEXED')).single;
-      if (row['n'] as int > allowed.$1 || row['largest'] as int > allowed.$2) {
+      List<String> columns = (await _columnsOf(table)).map((column) => column.name).toList();
+      String sizes = columns.map((column) => 'COALESCE(octet_length($column), 0) AS size_$column').join(', ');
+      Map<String, Object?> row = (await _select(
+        '''
+        SELECT COUNT(*) AS n,
+          COALESCE(MAX(MAX(${columns.map((column) => 'size_$column').join(', ')})), 0) AS largest,
+          COALESCE(SUM(${columns.map((column) => 'size_$column').join(' + ')}), 0) AS total,
+          COALESCE(SUM(${table == 'rec_weight' ? 'size_feature' : '0'}), 0) AS features
+        FROM (SELECT $sizes FROM $table NOT INDEXED LIMIT ?)
+        ''',
+        [allowed.$1 + 1],
+      ))
+          .single;
+      total += row['total'] as int;
+      if (row['n'] as int > allowed.$1 ||
+          row['largest'] as int > allowed.$2 ||
+          row['features'] as int > limits.featuresSize ||
+          total > limits.contentRatio * fileSize + limits.contentSlack) {
         return false;
       }
     }
-    return await _count('SELECT COALESCE(SUM(octet_length(feature)), 0) AS n FROM rec_weight NOT INDEXED') <= limits.featuresSize;
+    return true;
   }
 
   /// Conditions for values this app never stores. SQLite itself accepts nearly everything everywhere.
@@ -823,7 +842,8 @@ class RecDao {
   Future<bool> hasEmbeddingsOfLength(int dimension, {required String model}) async =>
       await _count('SELECT EXISTS (SELECT 1 FROM rec_cover WHERE model = ? AND length(emb) <> ?) AS n', [model, dimension]) == 0;
 
-  /// Calls [onRow] with every row of [table], a few at a time. Leaves out what isn't a number or a text.
+  /// Calls [onRow] with every row of [table], a few at a time. Leaves out what isn't a number or a text. The rest of the app gets a turn at least
+  /// every few milliseconds, unless a single row takes longer.
   Future<void> readAll(String table, void Function(Map<String, Object?> row) onRow) async {
     String columns = (await _columnsOf(table)).where((column) => column.type != 'BLOB').map((column) => column.name).join(', ');
 
@@ -838,7 +858,14 @@ class RecDao {
       if (rows.isEmpty) {
         return;
       }
-      rows.forEach(onRow);
+      Stopwatch sinceTurn = Stopwatch()..start();
+      for (Map<String, Object?> row in rows) {
+        if (sinceTurn.elapsed > const Duration(milliseconds: 8)) {
+          await Future.delayed(Duration.zero);
+          sinceTurn.reset();
+        }
+        onRow(row);
+      }
       last = rows.last['position_'] as int;
     }
   }

@@ -19,6 +19,17 @@ class RecZipException implements Exception {
   String toString() => 'RecZipException: $message';
 }
 
+/// The zip file can't be opened or read. Not a [FileSystemException] like one of the place it is unpacked to, which has nothing to do with it.
+class RecZipReadException implements Exception {
+  final FileSystemException cause;
+
+  const RecZipReadException(this.cause);
+
+  /// Without the path
+  @override
+  String toString() => 'RecZipReadException: ${cause.message}';
+}
+
 /// Reads single entries of a zip file that came from anywhere, piece by piece and never more than was asked for. Blocks, so use it in an isolate.
 ///
 /// The archive package can write such files without holding them in memory, but is no good for reading them: its search for the end of a file
@@ -43,10 +54,11 @@ class RecZipReader {
   final int _length;
   late final List<RecZipEntry> entries;
 
-  /// Throws a [RecZipException] if there is no directory of entries. Call [close] in the end.
-  RecZipReader(String path) : this._(File(path).openSync());
+  /// Throws a [RecZipException] if there is no directory of entries, and a [RecZipReadException] if the file can't be read. Call [close] in the
+  /// end.
+  RecZipReader(String path) : this._(_reading(() => File(path).openSync()));
 
-  RecZipReader._(this._file) : _length = _file.lengthSync() {
+  RecZipReader._(this._file) : _length = _reading(_file.lengthSync) {
     try {
       entries = _readDirectory();
     } catch (_) {
@@ -104,7 +116,7 @@ class RecZipReader {
   }
 
   /// Unpacks [entry] into [write]. Throws a [RecZipException] if it isn't exactly what the directory says or larger than [maxSize], [write] has
-  /// got a part of it then, but never more than [maxSize] bytes.
+  /// got a part of it then, but never more than [maxSize] bytes. What [write] throws gets out of here as it is.
   void extract(RecZipEntry entry, void Function(List<int> bytes) write, {required int maxSize}) {
     if (entry.size > maxSize) {
       throw const RecZipException('too large');
@@ -142,12 +154,22 @@ class RecZipReader {
     if (offset + size > _length) {
       throw const RecZipException('incomplete');
     }
-    _file.setPositionSync(offset);
-    Uint8List bytes = _file.readSync(size);
+    Uint8List bytes = _reading(() {
+      _file.setPositionSync(offset);
+      return _file.readSync(size);
+    });
     if (bytes.length != size) {
       throw const RecZipException('incomplete');
     }
     return ByteData.sublistView(bytes);
+  }
+
+  static T _reading<T>(T Function() action) {
+    try {
+      return action();
+    } on FileSystemException catch (e) {
+      throw RecZipReadException(e);
+    }
   }
 
   static int _uint16(ByteData data, int offset) => data.getUint16(offset, Endian.little);

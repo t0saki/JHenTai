@@ -31,6 +31,7 @@ String describeRecTransferError(Object error) {
     RecTransferError.damaged => 'recommendImportDamaged'.tr,
     RecTransferError.otherAccount => 'recommendImportOtherAccount'.tr,
     RecTransferError.modelFailed => 'recommendTransferModelFailed'.trArgs([error.model ?? '?']),
+    RecTransferError.storage => 'recommendTransferStorage'.tr,
     RecTransferError.other => 'failed'.tr,
   };
 }

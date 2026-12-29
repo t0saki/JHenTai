@@ -494,6 +494,17 @@ void main() {
         });
       }
 
+      test('is what matters: a model that passes is used, even if the app was left meanwhile', () async {
+        await start('ios');
+        await service.reloadState();
+        Directory directory = Directory.systemTemp.createTempSync('jhentai_rec_cover_file_');
+        addTearDown(() => directory.deleteSync(recursive: true));
+        await service.importCoverModel((File('${directory.path}/x')..writeAsStringSync(importableTestBytes)).path);
+        encoder.onLoad = () => [...leave, ...comeBack].forEach(lifecycle.add);
+        await service.useCoverModel(importableTestSpec);
+        expect([service.stats.covers.model, recommendSetting.coverBackend.value, problem()], [importableTestSpec, RecCoverBackend.coreMlProgram, null]);
+      });
+
       test('that begins in the background counts as one there', () async {
         await start('ios');
         await service.reloadState();
