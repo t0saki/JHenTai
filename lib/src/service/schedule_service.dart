@@ -13,6 +13,7 @@ import 'package:get/get_utils/get_utils.dart';
 import 'package:jhentai/src/database/dao/archive_dao.dart';
 import 'package:jhentai/src/database/dao/gallery_dao.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
+import 'package:jhentai/src/fork/update/fork_update_service.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
@@ -47,7 +48,7 @@ class ScheduleService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBea
 
   @override
   Future<void> doAfterBeanReady() async {
-    Timer(const Duration(seconds: 3), _checkUpdate);
+    Timer(const Duration(seconds: 3), ForkUpdateService.insteadOf(_checkUpdate));
     Timer(const Duration(seconds: 10), refreshGalleryTags);
     Timer(const Duration(seconds: 10), refreshArchiveTags);
     Timer(const Duration(seconds: 5), clearOutdatedImageCache);
