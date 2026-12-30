@@ -36,6 +36,7 @@ class SettingRecommendPage extends StatelessWidget {
               _buildAutoRefresh(),
               _buildRetentionDays(),
               _buildMaxPagesPerRefresh(),
+              _buildOldWorkInterval(service),
               const Divider(),
               SettingRecommendCovers(service: service),
               const Divider(),
@@ -134,8 +135,20 @@ class SettingRecommendPage extends StatelessWidget {
     );
   }
 
+  Widget _buildOldWorkInterval(RecommendService service) {
+    return _buildDropdown(
+      title: 'recommendOldWorks'.tr,
+      subtitle: 'recommendOldWorksHint'.trArgs(['${RecConstants.oldWorksPerCreator}']),
+      value: recommendSetting.oldWorkInterval,
+      options: RecommendSetting.oldWorkIntervalOptions,
+      describe: (interval) => interval == 0 ? 'recommendOldWorksNone'.tr : 'recommendOldWorksEvery'.trArgs(['$interval']),
+      onChanged: service.setOldWorkInterval,
+    );
+  }
+
   Widget _buildDropdown({
     required String title,
+    String? subtitle,
     required RxInt value,
     required List<int> options,
     required String Function(int option) describe,
@@ -144,6 +157,7 @@ class SettingRecommendPage extends StatelessWidget {
     return Obx(
       () => ListTile(
         title: Text(title),
+        subtitle: subtitle == null ? null : Text(subtitle),
         trailing: DropdownButton<int>(
           value: value.value,
           elevation: 4,

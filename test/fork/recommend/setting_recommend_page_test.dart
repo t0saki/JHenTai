@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_backend.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_branch.dart';
 import 'package:jhentai/src/fork/recommend/cover/rec_cover_download.dart';
@@ -119,13 +120,46 @@ void main() {
     await settle(tester);
     expect(recommendSetting.autoRefresh.value, isFalse);
 
-    expect(find.byType(DropdownButton<int>), findsNWidgets(4));
+    expect(find.byType(DropdownButton<int>), findsNWidgets(5));
     await tap(tester, '30 天');
     await tap(tester, '60 天');
     expect(recommendSetting.retentionDays.value, 60);
     await tap(tester, '8');
     await tap(tester, '16');
     expect(recommendSetting.maxPagesPerRefresh.value, 16);
+  });
+
+  testWidgets('the share of old works is changed by the service', (tester) async {
+    await pumpPage(tester);
+    expect([find.text('画师旧作'), find.text('高分新图的画师此前的作品，每位画师最多 3 本')], everyElement(findsOneWidget));
+    int resets = 0;
+    service.addListenerId(RecommendService.resetId, () => resets++);
+
+    await tap(tester, '每 10 本最多 1 本');
+    for (String option in ['不显示', '每 20 本最多 1 本', '每 5 本最多 1 本']) {
+      expect(find.text(option).hitTestable(), findsOneWidget, reason: option);
+    }
+    await tap(tester, '每 5 本最多 1 本');
+    expect([service.calls, recommendSetting.oldWorkInterval.value, resets], [['setOldWorkInterval(5)'], 5, 1]);
+    expect(find.text('每 5 本最多 1 本').hitTestable(), findsOneWidget);
+
+    await tap(tester, '每 5 本最多 1 本');
+    await tap(tester, '不显示');
+    expect([service.calls.last, recommendSetting.oldWorkInterval.value, resets], ['setOldWorkInterval(0)', 0, 2]);
+    expect(find.text('不显示').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('the share of old works in English, on a phone', (tester) async {
+    await pumpPage(tester, width: 360);
+    Get.locale = const Locale('en', 'US');
+    Get.forceAppUpdate();
+    await settle(tester);
+    expect(find.text('Of the creators of the best new galleries, at most 3 each'), findsOneWidget);
+    await tap(tester, 'At most 1 in 10');
+    await tap(tester, 'None');
+    expect(recommendSetting.oldWorkInterval.value, 0);
+    expect(find.text('None').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('actions, dangerous ones after a confirmation', (tester) async {

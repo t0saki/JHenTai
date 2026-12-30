@@ -7,6 +7,7 @@ import 'package:jhentai/src/fork/recommend/page/recommend_page_logic.dart';
 import 'package:jhentai/src/fork/recommend/page/recommend_text.dart';
 import 'package:jhentai/src/fork/recommend/rec_feed_config.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
+import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/pages/search/mixin/new_search_argument.dart';
@@ -217,6 +218,25 @@ void main() {
       service.update([RecommendService.resetId]);
       await settle(tester);
       expect([logic().state.searchConfig.keyword, logic().state.searchConfig.includeManga], ['imported', false]);
+    });
+
+    testWidgets('another share of old works shows the new list from its start', (tester) async {
+      RecommendSetting originalSetting = recommendSetting;
+      addTearDown(() => recommendSetting = originalSetting);
+      recommendSetting = RecommendSetting(operatingSystem: 'android');
+      service.setUpSynced(60);
+      await pumpPage(tester);
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -3000));
+      await settle(tester);
+      expect(shown().length, greaterThan(25));
+
+      service.calls.clear();
+      service.ranking = buildTestRanking(60).reversed.toList();
+      await service.setOldWorkInterval(5);
+      await settle(tester);
+      expect(service.calls, ['setOldWorkInterval(5)', 'buildRanking']);
+      expect(shown(), List.generate(25, (i) => 60 - i));
+      expect(card(60), findsOneWidget);
     });
 
     testWidgets('an edited feed is saved, then crawled', (tester) async {

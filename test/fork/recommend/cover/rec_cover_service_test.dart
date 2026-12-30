@@ -61,7 +61,7 @@ void main() {
 
   RecGallery metadata(int gid) {
     return RecGallery(
-      item: buildItem(gid, title: 'Title $gid', posted: 1000, tags: [gid < 20000 || gid % 3 == 0 ? 'artist:liked' : 'artist:other']),
+      item: buildItem(gid, title: 'Title $gid', posted: 1000, tags: [gid < 20000 || gid % 3 == 0 ? 'female:liked' : 'female:other']),
       thumb: 'https://ehgt.org/$gid.webp',
       fetchedAt: 0,
     );
@@ -115,7 +115,7 @@ void main() {
       ),
       memberId: () => member,
       loadBackground: () async => encodeBackground([
-        for (int i = 1; i <= 60; i++) {'g': i, 'c': 'Doujinshi', 't': 'Background $i', 'p': 1, 'x': ['artist:other']},
+        for (int i = 1; i <= 60; i++) {'g': i, 'c': 'Doujinshi', 't': 'Background $i', 'p': 1, 'x': ['female:other']},
       ]),
       train: (input) => trainTags(input),
       autoRefreshDelay: Duration.zero,

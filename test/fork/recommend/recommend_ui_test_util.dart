@@ -143,6 +143,12 @@ class FakeRecommendService extends RecommendService {
   }
 
   @override
+  Future<void> setOldWorkInterval(int value) {
+    calls.add('setOldWorkInterval($value)');
+    return super.setOldWorkInterval(value);
+  }
+
+  @override
   Future<RecExplanation?> explain(int gid) async => explanation;
 
   @override
@@ -277,6 +283,7 @@ List<RecRankedGallery> buildTestRanking(int count, {int from = 1}) {
         gallery: buildRecGallery(testGidBase + number, title: 'Gallery $number', posted: 1798300000, tags: ['artist:someone', 'language:chinese']),
         score: 1.0 - number,
         display: 1.0 - number,
+        isOld: false,
       ),
   ];
 }

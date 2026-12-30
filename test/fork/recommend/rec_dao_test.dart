@@ -229,11 +229,17 @@ void main() {
       expect([ranked.first.candidate.score, ranked.first.candidate.scoredModel, ranked.first.candidate.state], [2.0, 1, RecCandidateState.opened]);
       expect((await dao.listRanked(limit: 2, offset: 1)).map((r) => r.gallery.gid), [5, 1]);
       expect(await dao.listRankedKeys(), [
-        (gid: 3, score: 2.0, posted: 0),
-        (gid: 5, score: 0.5, posted: 0),
-        (gid: 1, score: 0.5, posted: 0),
-        (gid: 2, score: -1.0, posted: 0),
+        (gid: 3, score: 2.0, posted: 0, firstSeen: 0, source: 'feed'),
+        (gid: 5, score: 0.5, posted: 0, firstSeen: 0, source: 'feed'),
+        (gid: 1, score: 0.5, posted: 0, firstSeen: 0, source: 'feed'),
+        (gid: 2, score: -1.0, posted: 0, firstSeen: 0, source: 'feed'),
       ]);
+    });
+
+    test('the keys of the ranking tell where and when a candidate was found', () async {
+      await dao.insertCandidates([buildRecGallery(1, posted: 7)], source: RecCandidate.creatorSource('group:a b'), now: 20);
+      await dao.updateScores({1: 0.5}, modelVersion: 1);
+      expect(await dao.listRankedKeys(), [(gid: 1, score: 0.5, posted: 7, firstSeen: 20, source: 'creator:group:a b')]);
     });
 
     test('pruning keeps galleries that are still referenced', () async {
@@ -288,6 +294,47 @@ void main() {
     expect(input.dismissed.map((i) => i.gid).toSet(), {13, 16});
     expect([input.now, input.backgroundGz.length], [now, 3]);
     expect(await dao.countTrainableFavorites(), 2);
+  });
+
+  group('old works', () {
+    const int now = 1000 * day;
+    const int firstSeen = now - 20 * day;
+
+    Future<TrainingInput> load() => dao.loadTrainingInput(backgroundGz: Uint8List(0), now: now);
+
+    test('are no observed negatives, but dismissed ones still are negatives', () async {
+      Future<void> insert(List<int> gids, String source, int posted) =>
+          dao.insertCandidates([for (int gid in gids) buildRecGallery(gid, posted: posted)], source: source, now: firstSeen);
+
+      await insert([1, 2, 3], 'creator:artist:a', firstSeen - 400 * day);
+      await insert([4], 'creator:artist:a', firstSeen - 5 * day);
+      await insert([5], 'feed', firstSeen - 400 * day);
+      await dao.setCandidateState(2, RecCandidateState.dismissed);
+      await dao.setCandidateState(3, RecCandidateState.opened);
+
+      TrainingInput input = await load();
+      expect(input.observedNegatives.map((i) => i.gid).toSet(), {4, 5});
+      expect(input.dismissed.map((i) => i.gid), [2]);
+    });
+
+    test('are the same ones in SQL and in Dart', () async {
+      const int limit = firstSeen - RecConstants.oldWorkAgeSeconds;
+      int gid = 0;
+      Set<int> expected = {};
+      for (String source in ['feed', 'creator:artist:a', 'creator:group:g', 'creator:', 'creator', 'Creator:artist:a', 'xcreator:artist:a']) {
+        for (int posted in [0, limit - 1, limit, limit + 1, firstSeen, now]) {
+          gid++;
+          await dao.insertCandidates([buildRecGallery(gid, posted: posted)], source: source, now: firstSeen);
+          if (RecCandidate.isOldWork(source: source, posted: posted, firstSeen: firstSeen)) {
+            expected.add(gid);
+          }
+        }
+      }
+      expect(expected, hasLength(3 * 2));
+
+      Set<int> others = (await load()).observedNegatives.map((i) => i.gid).toSet();
+      expect({for (int i = 1; i <= gid; i++) i}.difference(others), expected);
+    });
   });
 
   test('model is replaced as a whole and versioned', () async {

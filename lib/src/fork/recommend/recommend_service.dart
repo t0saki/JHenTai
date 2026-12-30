@@ -21,6 +21,7 @@ import 'package:jhentai/src/fork/recommend/rec_feed_crawl.dart';
 import 'package:jhentai/src/fork/recommend/rec_gallery_convert.dart';
 import 'package:jhentai/src/fork/recommend/rec_item.dart';
 import 'package:jhentai/src/fork/recommend/rec_metadata_sync.dart';
+import 'package:jhentai/src/fork/recommend/rec_ranking.dart';
 import 'package:jhentai/src/fork/recommend/rec_request_gate.dart';
 import 'package:jhentai/src/fork/recommend/rec_scorer.dart';
 import 'package:jhentai/src/fork/recommend/rec_site_api.dart';
@@ -103,8 +104,9 @@ class RecStats {
   bool get isInitialSyncDone => favoritesSyncedAt != null;
 }
 
-/// [score] is the tag score plus what the cover adds. [display] is the value the list is ordered by: [score] plus the bonus for new uploads
-typedef RecRankedGallery = ({RecGallery gallery, double score, double display});
+/// [score] is the tag score plus what the cover adds. [display] is [score] plus the bonus for new uploads, the list is arranged by it. [isOld]: see
+/// [RecCandidate.isOldWork].
+typedef RecRankedGallery = ({RecGallery gallery, double score, double display, bool isOld});
 
 /// [cover] is the part of [score] that comes from the cover, null if the cover doesn't count
 typedef RecExplanation = ({double score, double? cover, List<RecFeatureWeight> positive, List<RecFeatureWeight> negative});
@@ -145,7 +147,7 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
   /// [coverModels], [coverDownload]
   static const String coverModelsId = 'recommendCoverModelsId';
 
-  /// What was built from [buildRanking] before is obsolete: other account, other feed, or everything was deleted
+  /// What was built from [buildRanking] before is obsolete: other account, other feed, other share of old works, or everything was deleted
   static const String resetId = 'recommendResetId';
 
   static const String feedConfigKey = RecFeedConfig.key;
@@ -479,7 +481,8 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
         meta.trainedAt > now;
   }
 
-  /// Candidates first seen before this may go. Each one first has to be a negative of at least one training, once there is a model.
+  /// Candidates first seen before this may go. Each one first has to be a negative of at least one training, once there is a model. Old works never
+  /// are, but they wait just as long.
   static int pruneBefore({required int now, required int retentionDays, required int? trainedAt}) {
     int expired = now - retentionDays * RecConstants.secondsPerDay;
     return trainedAt == null ? expired : math.min(expired, trainedAt - RecConstants.observedNegativeAgeSeconds);
@@ -609,21 +612,10 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
     run.feedGeneration = _feedGeneration;
     SearchConfig feed = await loadFeed();
     await _feedCrawl.crawl(feed, maxPages: recommendSetting.maxPagesPerRefresh.value, onProgress: _onProgress, cancelToken: run.token);
-    RecModel? model = recommendSetting.creatorBacklog.isTrue ? await _loadModel() : null;
-    if (model != null) {
-      /// It would switch back to the feed it is given
-      if (run.feedGeneration != _feedGeneration) {
-        throw const RecSyncException(RecStopReason.cancelled, 'The feed was changed');
-      }
-      await _feedCrawl.crawlCreators(feed, weights: model.weights, onProgress: _onProgress, cancelToken: run.token);
-    }
     await _readStats();
     run.check();
 
-    _enterPhase(RecPhase.fetchingMetadata);
-    await _metadataSync.sync(onProgress: _onProgress, cancelToken: run.token);
-    await _readStats();
-    run.check();
+    await _fetchMetadata(run);
 
     /// New candidates still get a score of the previous model if the training fails
     (Object, StackTrace)? trainingFailure;
@@ -636,8 +628,52 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
       trainingFailure = (e, s);
     }
     await _scoreCandidates(run);
+
+    /// Before the creators are looked at: expired candidates must neither choose them nor keep their works from being found again, a gallery that is
+    /// still a candidate is skipped
     await _pruneCandidates(run);
+
+    /// The old works it finds belong in the list of this refresh
+    if (await _crawlCreators(run, feed)) {
+      await _fetchMetadata(run);
+      await _scoreCandidates(run);
+    }
     return trainingFailure;
+  }
+
+  Future<void> _fetchMetadata(_Run run) async {
+    _enterPhase(RecPhase.fetchingMetadata);
+    await _metadataSync.sync(onProgress: _onProgress, cancelToken: run.token);
+    await _readStats();
+    run.check();
+  }
+
+  /// Looks for older works of the creators of the best new galleries: a new one is when the user is most likely to want the others. Returns whether
+  /// it read anything.
+  Future<bool> _crawlCreators(_Run run, SearchConfig feed) async {
+    if (recommendSetting.creatorBacklog.isFalse || recommendSetting.oldWorkInterval.value <= 0 || await _loadModel() == null) {
+      return false;
+    }
+    List<String> wanted = creatorsToCrawl(await _buildRanking());
+    run.check();
+
+    /// It would switch back to the feed it is given
+    if (run.feedGeneration != _feedGeneration) {
+      throw const RecSyncException(RecStopReason.cancelled, 'The feed was changed');
+    }
+    _enterPhase(RecPhase.crawlingFeed);
+    FeedCrawlResult result = await _feedCrawl.crawlCreators(feed, wanted: wanted, onProgress: _onProgress, cancelToken: run.token);
+    await _readStats();
+    run.check();
+    return result.pages > 0;
+  }
+
+  /// Without duplicates, those of the best galleries first. [ranking] is what [buildRanking] returns, its old works trigger nothing.
+  @visibleForTesting
+  static List<String> creatorsToCrawl(List<RecRankedGallery> ranking) {
+    return {
+      for (RecRankedGallery row in ranking.where((row) => !row.isOld).take(RecConstants.creatorTriggerTop)) ...triggerCreators(row.gallery.item.tags),
+    }.toList();
   }
 
   /// Returns false if there are too few favorites. Without [force], only trains when due.
@@ -832,47 +868,62 @@ class RecommendService extends GetxController with JHLifeCircleBeanErrorCatch im
 
   // ---------------------------------------------------------------- ranking
 
-  /// Everything to show, best first. Galleries blocked by the user's local rules are left out.
-  Future<List<RecRankedGallery>> buildRanking() async {
-    if (await _ensureAccount() == null) {
-      return [];
-    }
+  /// Everything to show, best first but arranged by [arrangeRanking]. Galleries blocked by the user's local rules are left out.
+  Future<List<RecRankedGallery>> buildRanking() async => await _ensureAccount() == null ? [] : await _buildRanking();
 
+  /// For a run, which must not wait for the switch to another account: that waits for the end of the run
+  Future<List<RecRankedGallery>> _buildRanking() async {
     int now = _gate.nowSeconds;
-    List<({int gid, double score, int posted})> candidates = await _dao.listRankedKeys();
+    List<RecRankedKey> candidates = await _dao.listRankedKeys();
     Map<int, double> covers = await _coverContributions(candidates);
-    List<({int gid, double score, double display})> keys = candidates.map((key) {
+    List<({RecRankedKey key, double score, double display})> scored = candidates.map((key) {
       double score = key.score + (covers[key.gid] ?? 0);
-      return (gid: key.gid, score: score, display: displayScore(score, posted: key.posted, now: now));
+      return (key: key, score: score, display: displayScore(score, posted: key.posted, now: now));
     }).toList()
       ..sort((a, b) {
         int result = b.display.compareTo(a.display);
-        return result != 0 ? result : b.gid.compareTo(a.gid);
+        return result != 0 ? result : b.key.gid.compareTo(a.key.gid);
       });
 
-    List<RecRankedGallery> ranking = [];
-    for (List<({int gid, double score, double display})> chunk in keys.slices(_rankingChunk)) {
+    /// Blocked ones must be gone before the arrangement, they would take the places of others
+    Map<int, RecRankedGallery> rows = {};
+    List<RecRankingEntry> entries = [];
+    for (List<({RecRankedKey key, double score, double display})> chunk in scored.slices(_rankingChunk)) {
       Map<int, RecGallery> galleries = {
-        for (RecGallery gallery in await _dao.getGalleries(chunk.map((key) => key.gid).toList())) gallery.gid: gallery,
+        for (RecGallery gallery in await _dao.getGalleries(chunk.map((row) => row.key.gid).toList())) gallery.gid: gallery,
       };
       List<Gallery> allowed = await localBlockRuleService.executeRules<Gallery>(galleries.values.map(recGallery2Gallery).toList());
       Set<int> allowedGids = {for (Gallery gallery in allowed) gallery.gid};
-      for (({int gid, double score, double display}) key in chunk) {
-        if (allowedGids.contains(key.gid)) {
-          ranking.add((gallery: galleries[key.gid]!, score: key.score, display: key.display));
+      for (({RecRankedKey key, double score, double display}) row in chunk) {
+        RecRankedKey key = row.key;
+        if (!allowedGids.contains(key.gid)) {
+          continue;
         }
+        RecGallery gallery = galleries[key.gid]!;
+        bool isOld = RecCandidate.isOldWork(source: key.source, posted: key.posted, firstSeen: key.firstSeen);
+        String? batch = isOld ? key.source : null;
+        List<String> creators = rankingCreators(gallery.item.tags, batch: batch);
+        rows[key.gid] = (gallery: gallery, score: row.score, display: row.display, isOld: isOld);
+        entries.add((gid: key.gid, display: row.display, isOld: isOld, creators: creators, batch: batch));
       }
     }
-    return ranking;
+    return [for (int gid in arrangeRanking(entries, interval: recommendSetting.oldWorkInterval.value)) rows[gid]!];
+  }
+
+  /// See [RecommendSetting.oldWorkInterval]. The pages show the new list at once.
+  Future<void> setOldWorkInterval(int value) async {
+    await recommendSetting.saveOldWorkInterval(value);
+    update([rankingId, resetId]);
   }
 
   /// See [coverContributions]. Empty if the covers are switched off or their scores can't be read.
-  Future<Map<int, double>> _coverContributions(List<({int gid, double score, int posted})> candidates) async {
+  Future<Map<int, double>> _coverContributions(List<RecRankedKey> candidates) async {
     if (recommendSetting.useCovers.isFalse) {
       return const {};
     }
     try {
-      return coverContributions(tagScores: {for (var candidate in candidates) candidate.gid: candidate.score}, coverScores: await _coverBranch.loadScores());
+      Map<int, double> tagScores = {for (RecRankedKey candidate in candidates) candidate.gid: candidate.score};
+      return coverContributions(tagScores: tagScores, coverScores: await _coverBranch.loadScores());
     } catch (e, s) {
       log.error('Rank without covers', e, s);
       return const {};

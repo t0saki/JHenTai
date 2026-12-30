@@ -192,49 +192,76 @@ void main() {
   });
 
   group('creators', () {
-    const Map<String, double> weights = {'t:artist:a b': 1, 't:group:g': 3, 't:artist:c': 2, 't:female:x': 9, 'u:up': 9, 't:artist:bad': -1};
+    const List<String> wanted = ['group:g', 'artist:c', 'artist:a b'];
 
-    test('picks by last crawl, then by weight', () {
-      const int now = 100 * RecConstants.secondsPerDay;
-      List<String> pick(Map<String, dynamic> crawled, [int limit = 2]) => RecFeedCrawl.pickCreators(weights, crawled, now: now, limit: limit);
+    Future<Map<String, dynamic>?> crawled() => dao.getKvJson(RecKvKeys.creatorCrawled);
 
-      expect(pick({}, 10), ['group:g', 'artist:c', 'artist:a b']);
+    test('picks the first ones that were not crawled for 90 days', () {
+      const int now = 1000 * RecConstants.secondsPerDay;
+      List<String> pick(Map<String, dynamic> crawled, [int limit = 2]) => RecFeedCrawl.pickCreators(wanted, crawled, now: now, limit: limit);
+
+      expect(pick({}, 10), wanted);
       expect(pick({}), ['group:g', 'artist:c']);
-      expect(pick({'group:g': 5, 'artist:c': 4}, 10), ['artist:a b', 'artist:c', 'group:g']);
-      expect(pick({'group:g': now - 20 * RecConstants.secondsPerDay, 'artist:c': now - 21 * RecConstants.secondsPerDay}), ['artist:a b', 'artist:c']);
-      expect(pick({'group:g': now + 1, 'artist:c': 'damaged'}), ['group:g', 'artist:c']);
+      expect(pick({}, 0), isEmpty);
+      expect(RecFeedCrawl.pickCreators([], {'artist:c': 5}, now: now, limit: 2), isEmpty);
 
-      Map<String, double> many = {for (int i = 0; i < 100; i++) 't:artist:$i': 100.0 - i};
-      expect(RecFeedCrawl.pickCreators(many, {}, now: now, limit: 100), hasLength(RecConstants.creatorPoolSize));
+      /// When they were crawled doesn't matter as long as they are due
+      expect(pick({'group:g': 5, 'artist:c': 4}, 10), wanted);
+      const int limit = now - 90 * RecConstants.secondsPerDay;
+      expect(pick({'group:g': limit + 1, 'artist:c': limit}), ['artist:c', 'artist:a b']);
+      expect(pick({'group:g': now, 'artist:c': now, 'artist:a b': now}), isEmpty);
+
+      /// Written with a wrong clock, or damaged
+      expect(pick({'group:g': now + 1, 'artist:c': 'damaged', 'artist:a b': null}, 10), wanted);
     });
 
-    test('reads one page each and rotates', () async {
-      expect(await crawler.crawlCreators(feed(), weights: weights), (pages: 2, newCandidates: 3));
+    test('reads one page each, then those that come next', () async {
+      expect(await crawler.crawlCreators(feed(), wanted: wanted), (pages: 2, newCandidates: 3));
       expect(cursors, [null, null]);
       expect(keywords, [r'language:chinese$ group:"g$"', r'language:chinese$ artist:"c$"']);
       expect((await dao.getCandidate(1000))!.source, 'creator:group:g');
       expect(await highWater(), isNull);
 
       keywords.clear();
-      expect((await crawler.crawlCreators(feed(), weights: weights)).pages, 1);
+      expect((await crawler.crawlCreators(feed(), wanted: wanted)).pages, 1);
       expect(keywords, [r'language:chinese$ artist:"a b$"']);
-      expect((await crawler.crawlCreators(feed(), weights: weights)).pages, 0);
+      expect((await crawler.crawlCreators(feed(), wanted: wanted)).pages, 0);
+      expect(await crawler.crawlCreators(feed(), wanted: []), (pages: 0, newCandidates: 0));
+
+      keywords.clear();
+      clock.now = clock.now.add(const Duration(days: 90));
+      expect((await crawler.crawlCreators(feed(), wanted: wanted)).pages, 2);
+      expect(keywords, [r'language:chinese$ group:"g$"', r'language:chinese$ artist:"c$"']);
+    });
+
+    test('only remembers those that are not due', () async {
+      await dao.setKv(RecKvKeys.feedSignature, RecFeedCrawl.signatureOf(feed()));
+      await dao.setKvJson(RecKvKeys.creatorCrawled, {
+        'artist:recent': clock.seconds - 89 * RecConstants.secondsPerDay,
+        'artist:long ago': clock.seconds - 91 * RecConstants.secondsPerDay,
+        'artist:future': clock.seconds + 1000,
+        'artist:damaged': 'x',
+        'artist:nested': [1],
+      });
+      await crawler.crawlCreators(feed(), wanted: ['artist:c']);
+      expect(await crawled(), {'artist:recent': clock.seconds - 89 * RecConstants.secondsPerDay, 'artist:c': clock.seconds});
     });
 
     test('a creator whose page cannot be parsed does not block the others', () async {
       onRequest = (_) => throw const FormatException();
-      expect(await crawler.crawlCreators(feed(), weights: weights), (pages: 2, newCandidates: 0));
+      expect(await crawler.crawlCreators(feed(), wanted: wanted), (pages: 2, newCandidates: 0));
+      expect((await crawled())!.keys, ['group:g', 'artist:c']);
       onRequest = (_) {};
       keywords.clear();
-      await crawler.crawlCreators(feed(), weights: weights);
+      await crawler.crawlCreators(feed(), wanted: wanted);
       expect(keywords, [r'language:chinese$ artist:"a b$"']);
     });
 
     test('a ban stops the run and leaves the creator due', () async {
       onRequest = (_) => throw EHSiteException(type: EHSiteExceptionType.banned, message: '');
-      await expectLater(crawler.crawlCreators(feed(), weights: weights), throwsStop(RecStopReason.coolingDown));
+      await expectLater(crawler.crawlCreators(feed(), wanted: wanted), throwsStop(RecStopReason.coolingDown));
       expect(cursors, hasLength(1));
-      expect(await dao.getKv(RecKvKeys.creatorCrawled), isNull);
+      expect(await crawled(), isNull);
     });
   });
 }

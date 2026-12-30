@@ -14,6 +14,9 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   /// Never shorter than the time a candidate needs to count as a negative
   static const List<int> retentionDaysOptions = [21, 30, 60];
   static const List<int> maxPagesPerRefreshOptions = [4, 8, 16];
+
+  /// 0: old works are neither shown nor looked for
+  static const List<int> oldWorkIntervalOptions = [0, 20, 10, 5];
   static const List<int> coversPerRefreshOptions = [150, 300, 600];
   static const List<int> coverThreadsOptions = [2, 4];
 
@@ -24,6 +27,9 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   RxInt retentionDays = 30.obs;
   RxInt maxPagesPerRefresh = RecConstants.defaultFeedPagesPerRefresh.obs;
   RxBool creatorBacklog = true.obs;
+
+  /// At most one old work in this many places of the list, see [arrangeRanking]
+  RxInt oldWorkInterval = RecConstants.defaultOldWorkInterval.obs;
 
   /// Whether covers are looked at and count in the ranking
   RxBool useCovers = true.obs;
@@ -46,6 +52,7 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
     /// Other values than the options would break the dropdowns
     dynamic retentionDays = map['retentionDays'];
     dynamic maxPagesPerRefresh = map['maxPagesPerRefresh'];
+    dynamic oldWorkInterval = map['oldWorkInterval'];
     dynamic coversPerRefresh = map['coversPerRefresh'];
     dynamic coverModel = map['coverModel'];
     dynamic coverThreads = map['coverThreads'];
@@ -54,6 +61,7 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
     this.retentionDays.value = retentionDaysOptions.contains(retentionDays) ? retentionDays : this.retentionDays.value;
     this.maxPagesPerRefresh.value = maxPagesPerRefreshOptions.contains(maxPagesPerRefresh) ? maxPagesPerRefresh : this.maxPagesPerRefresh.value;
     creatorBacklog.value = map['creatorBacklog'] ?? creatorBacklog.value;
+    this.oldWorkInterval.value = oldWorkIntervalOptions.contains(oldWorkInterval) ? oldWorkInterval : this.oldWorkInterval.value;
     useCovers.value = map['useCovers'] ?? useCovers.value;
     this.coversPerRefresh.value = coversPerRefreshOptions.contains(coversPerRefresh) ? coversPerRefresh : this.coversPerRefresh.value;
     this.coverModel.value = coverModel is String ? coverModel : this.coverModel.value;
@@ -71,6 +79,7 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
       'retentionDays': retentionDays.value,
       'maxPagesPerRefresh': maxPagesPerRefresh.value,
       'creatorBacklog': creatorBacklog.value,
+      'oldWorkInterval': oldWorkInterval.value,
       'useCovers': useCovers.value,
       'coversPerRefresh': coversPerRefresh.value,
       'coverModel': coverModel.value,
@@ -106,6 +115,12 @@ class RecommendSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeC
   Future<void> saveCreatorBacklog(bool value) async {
     log.debug('saveCreatorBacklog:$value');
     creatorBacklog.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveOldWorkInterval(int value) async {
+    log.debug('saveOldWorkInterval:$value');
+    oldWorkInterval.value = value;
     await saveBeanConfig();
   }
 

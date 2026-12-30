@@ -105,11 +105,11 @@ class RecFeedCrawl {
     return (pages: pages, newCandidates: newCandidates);
   }
 
-  /// One page of the feed for each of the two favorite creators that weren't looked at for the longest time, to find their older works.
-  /// [weights] are those of the model. Throws a [RecSyncException] when the run has to stop.
+  /// One page of the feed for each of the first two of the [wanted] creators that are due, to find their older works. See [pickCreators].
+  /// Throws a [RecSyncException] when the run has to stop.
   Future<FeedCrawlResult> crawlCreators(
     SearchConfig feed, {
-    required Map<String, double> weights,
+    required List<String> wanted,
     RecProgressCallback? onProgress,
     RecCancelToken? cancelToken,
   }) async {
@@ -117,7 +117,7 @@ class RecFeedCrawl {
     String signature = signatureOf(feed);
 
     List<String> creators = pickCreators(
-      weights,
+      wanted,
       await dao.getKvJson(RecKvKeys.creatorCrawled) ?? const {},
       now: gate.nowSeconds,
       limit: RecConstants.maxCreatorPagesPerRefresh,
@@ -153,33 +153,14 @@ class RecFeedCrawl {
     return (pages: pages, newCandidates: newCandidates);
   }
 
-  /// The [limit] creators ('artist:name' or 'group:name') to crawl next: never crawled ones first, then the longest ago, then by weight.
-  /// [crawled] maps creators to unix seconds.
-  static List<String> pickCreators(Map<String, double> weights, Map<String, dynamic> crawled, {required int now, required int limit}) {
-    List<MapEntry<String, double>> creators = [
-      for (MapEntry<String, double> entry in weights.entries)
-        if (entry.value > 0 && (entry.key.startsWith('t:artist:') || entry.key.startsWith('t:group:'))) MapEntry(entry.key.substring(2), entry.value),
-    ]..sort((a, b) {
-        int result = b.value.compareTo(a.value);
-        return result != 0 ? result : a.key.compareTo(b.key);
-      });
-
-    /// A time in the future was written with a wrong clock
-    int crawledAt(String creator) {
-      dynamic time = crawled[creator];
-      return time is int && time <= now ? time : 0;
-    }
-
-    List<String> pool = creators.take(RecConstants.creatorPoolSize).map((entry) => entry.key).toList();
-    Map<String, int> rank = {for (int i = 0; i < pool.length; i++) pool[i]: i};
-    return (pool.where((creator) => now - crawledAt(creator) >= RecConstants.creatorRecrawlSeconds).toList()
-          ..sort((a, b) {
-            int result = crawledAt(a).compareTo(crawledAt(b));
-            return result != 0 ? result : rank[a]!.compareTo(rank[b]!);
-          }))
-        .take(limit)
-        .toList();
+  /// The first [limit] of the [wanted] creators ('artist:name' or 'group:name', best first) that weren't crawled lately. [crawled] maps creators
+  /// to unix seconds.
+  static List<String> pickCreators(List<String> wanted, Map<String, dynamic> crawled, {required int now, required int limit}) {
+    return wanted.where((creator) => !_isCrawledLately(crawled[creator], now)).take(limit).toList();
   }
+
+  /// A time in the future was written with a wrong clock. It doesn't count, nor does a damaged one.
+  static bool _isCrawledLately(dynamic time, int now) => time is int && time <= now && now - time < RecConstants.creatorRecrawlSeconds;
 
   Future<FeedPage> _fetch(SearchConfig searchConfig, String? cursor, RecRequestBudget budget, RecCancelToken? cancelToken) {
     return gate.run(RecRequestKind.listPage, () => fetchPage(searchConfig, cursor), budget: budget, cancelToken: cancelToken);
@@ -196,8 +177,12 @@ class RecFeedCrawl {
       ];
       int count = await dao.insertCandidates(galleries, source: source, now: gate.nowSeconds);
       if (crawledCreator != null) {
+        int now = gate.nowSeconds;
         Map<String, dynamic> crawled = await dao.getKvJson(RecKvKeys.creatorCrawled) ?? {};
-        await dao.setKvJson(RecKvKeys.creatorCrawled, {...crawled, crawledCreator: gate.nowSeconds});
+
+        /// The others don't count any more
+        crawled.removeWhere((_, time) => !_isCrawledLately(time, now));
+        await dao.setKvJson(RecKvKeys.creatorCrawled, {...crawled, crawledCreator: now});
       }
       return count;
     });

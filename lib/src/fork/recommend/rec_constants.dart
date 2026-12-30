@@ -67,8 +67,34 @@ class RecConstants {
   static const int feedLateUploadSeconds = 14 * secondsPerDay;
 
   static const int maxCreatorPagesPerRefresh = 2;
-  static const int creatorPoolSize = 60;
-  static const int creatorRecrawlSeconds = 21 * secondsPerDay;
+
+  /// On purpose longer than any retention of candidates: old works that got no favorite must not come back every few weeks, even if their creator
+  /// has a new upload meanwhile. The first page of a creator's works rarely changes, and new ones come with the feed anyway.
+  static const int creatorRecrawlSeconds = 90 * secondsPerDay;
+
+  /// So many of the best new galleries decide whose older works are looked for
+  static const int creatorTriggerTop = 50;
+
+  /// A gallery with more artists, or groups if it has no artist, is an anthology and says little about each of them
+  static const int maxTriggerCreatorsPerGallery = 2;
+
+  /// A gallery found by looking for the works of a creator is an old work if it was posted this long before it was found
+  static const int oldWorkAgeSeconds = 30 * secondsPerDay;
+
+  /// The arrangement of the list, see [arrangeRanking]. These come from offline tuning as well.
+  ///
+  /// At most one old work in this many places. The default of the setting, where 0 means none at all.
+  static const int defaultOldWorkInterval = 10;
+
+  /// Old works listed of those found by looking for the same creator
+  static const int oldWorksPerCreator = 3;
+
+  /// Places between two galleries of the same creator, and between two old works of the same creator
+  static const int creatorGap = 8;
+  static const int oldWorkCreatorGap = 25;
+
+  /// How far down the list the next gallery is looked for when the best ones are too close to others of their creators. Limits the work.
+  static const int rankingLookahead = 400;
 
   /// Favorites added or removed since the last training that make a new one due
   static const int retrainAfterFavoriteChanges = 20;

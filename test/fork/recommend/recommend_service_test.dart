@@ -65,14 +65,22 @@ void main() {
   late List<TrainingInput> trainings;
   late Future<TrainingOutput> Function(TrainingInput input) trainer;
 
+  /// What the site finds for a creator ('artist:name'). Gids from 30000 on were posted long ago.
+  late Map<String, List<int>> siteWorks;
+
+  /// Nobody made the other galleries
+  late Map<int, List<String>> creators;
+
+  int postedAt(int gid) => clock.seconds - (gid < 30000 ? 5 : 400) * day;
+
   /// Odd uploads look like the favorites
   RecGallery metadata(int gid) {
     return RecGallery(
       item: buildItem(
         gid,
         title: 'Title $gid',
-        posted: clock.seconds - 5 * day,
-        tags: [gid < 20000 || gid.isOdd ? 'artist:liked' : 'artist:other', 'language:chinese'],
+        posted: postedAt(gid),
+        tags: [...?creators[gid], gid < 20000 || gid.isOdd ? 'female:liked' : 'female:other', 'language:chinese'],
       ),
       thumb: 'https://ehgt.org/$gid.webp',
       fetchedAt: 0,
@@ -116,15 +124,16 @@ void main() {
         gate: gate,
         fetchPage: (searchConfig, cursor) async {
           await answer('feed ${searchConfig.keyword}');
+          RegExpMatch? creator = RegExp(r'((?:artist|group):)"(.+)\$"').firstMatch(searchConfig.keyword ?? '');
           return FeedPage(rows: [
-            for (int gid in siteUploads)
-              FeedPageRow(gallery: RecGallery(item: buildItem(gid, posted: clock.seconds), fetchedAt: RecGallery.provisional)),
+            for (int gid in creator == null ? siteUploads : siteWorks['${creator.group(1)}${creator.group(2)}'] ?? const [])
+              FeedPageRow(gallery: RecGallery(item: buildItem(gid, posted: postedAt(gid)), fetchedAt: RecGallery.provisional)),
           ]);
         },
       ),
       memberId: () => member,
       loadBackground: () async => encodeBackground([
-        for (int i = 1; i <= 60; i++) {'g': i, 'c': 'Doujinshi', 't': 'Background $i', 'p': 1, 'x': ['artist:other']},
+        for (int i = 1; i <= 60; i++) {'g': i, 'c': 'Doujinshi', 't': 'Background $i', 'p': 1, 'x': ['female:other']},
       ]),
       train: (input) {
         trainings.add(input);
@@ -140,6 +149,8 @@ void main() {
     member = 1;
     siteFavorites = List.generate(40, (i) => 10040 - i);
     siteUploads = List.generate(6, (i) => 20006 - i);
+    siteWorks = {};
+    creators = {};
     requests = [];
     onRequest = (_) {};
     trainings = [];
@@ -187,7 +198,7 @@ void main() {
       RecCandidate before = (await dao.getCandidate(20005))!;
       expect(before.scoredModel, 1);
       RecModel model = (await dao.loadModel())!;
-      expect(before.score, closeTo(model.score(['t:artist:liked', 'k:doujinshi']), 1e-9));
+      expect(before.score, closeTo(model.score(['t:female:liked', 'k:doujinshi']), 1e-9));
 
       expect(await service.retrain(), RecRunResult.completed);
       expect((await dao.getCandidate(20005))!.scoredModel, 2);
@@ -339,19 +350,6 @@ void main() {
       expect(await service.buildRanking(), isEmpty);
     });
 
-    test('creators are only crawled with a model and if switched on', () async {
-      recommendSetting.creatorBacklog.value = true;
-      await syncInitially();
-      await service.refresh();
-      expect(requests, contains(r'feed language:chinese$ artist:"liked$"'));
-
-      requests.clear();
-      recommendSetting.creatorBacklog.value = false;
-      await dao.deleteKv(RecKvKeys.creatorCrawled);
-      await service.refresh();
-      expect(requests, ['favorites', r'feed language:chinese$']);
-    });
-
     test('update() without ids does not start a refresh', () async {
       await syncInitially();
       int notified = 0;
@@ -367,6 +365,298 @@ void main() {
       expect(service.stats.favorites, 40);
       expect(await service.fullResyncFavorites(), RecRunResult.completed);
       expect(service.stats.favorites, 39);
+    });
+  });
+
+  group('old works', () {
+    /// Of the newest uploads, best first: two artists, one of them again, an anthology, a group
+    void addCreators() {
+      siteUploads = List.generate(12, (i) => 20012 - i);
+      creators = {
+        20011: ['artist:a', 'artist:b', 'group:x'],
+        20009: ['artist:b'],
+        20007: ['artist:x', 'artist:y', 'artist:z'],
+        20005: ['group:g'],
+      };
+      siteWorks = {
+        'artist:a': [30001, 30003],
+        'artist:b': [30005],
+        'group:g': [30007],
+      };
+      recommendSetting.creatorBacklog.value = true;
+    }
+
+    List<String> creatorRequests() => requests.where((request) => request.contains('"')).toList();
+
+    test('are looked for after the scoring, and are in the list of the same refresh', () async {
+      addCreators();
+      List<RecPhase> phases = [];
+      service.addListenerId(RecommendService.statusId, () => phases.isEmpty || phases.last != service.phase ? phases.add(service.phase) : null);
+      expect(await service.startInitialSync(), RecRunResult.completed);
+
+      expect(requests, [
+        'favorites', 'favorites', r'feed language:chinese$', 'gdata', 'gdata', 'gdata', //
+        r'feed language:chinese$ artist:"a$"', r'feed language:chinese$ artist:"b$"', 'gdata',
+      ]);
+      expect(phases.where((phase) => phase != RecPhase.idle), [
+        RecPhase.syncingFavorites, RecPhase.crawlingFeed, RecPhase.fetchingMetadata, RecPhase.training, RecPhase.scoring, //
+        RecPhase.crawlingFeed, RecPhase.fetchingMetadata, RecPhase.scoring,
+      ]);
+      for (int gid in siteWorks['artist:a']!) {
+        RecCandidate candidate = (await dao.getCandidate(gid))!;
+        expect([candidate.source, candidate.score, candidate.scoredModel], ['creator:artist:a', isNotNull, 1]);
+      }
+      List<RecRankedGallery> ranking = await service.buildRanking();
+      expect(ranking.where((row) => row.isOld).map((row) => row.gallery.gid), unorderedEquals([30001, 30003, 30005]));
+      expect(service.stats.missingMetadata, 0);
+
+      /// Then those that come next, until all were crawled
+      requests.clear();
+      await service.refresh();
+      expect(requests, ['favorites', r'feed language:chinese$', r'feed language:chinese$ group:"g$"', 'gdata']);
+      expect((await dao.getCandidate(30007))!.score, isNotNull);
+      requests.clear();
+      phases.clear();
+      await service.refresh();
+      expect(requests, ['favorites', r'feed language:chinese$']);
+
+      /// Nothing was found, so there is no second round of metadata and scores
+      expect(phases.where((phase) => phase != RecPhase.idle), [
+        RecPhase.syncingFavorites, RecPhase.crawlingFeed, RecPhase.fetchingMetadata, RecPhase.scoring, RecPhase.crawlingFeed, //
+      ]);
+    });
+
+    test('are looked for in the order of the list, not of the gids', () async {
+      addCreators();
+
+      /// The newest upload, but it doesn't look like the favorites
+      creators[20012] = ['artist:late'];
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect(creatorRequests(), [r'feed language:chinese$ artist:"a$"', r'feed language:chinese$ artist:"b$"']);
+    });
+
+    test('are only those posted long before they were found, the others are new ones', () async {
+      addCreators();
+      siteWorks['artist:a'] = [30001, 29001];
+      await syncInitially();
+      Map<int, bool> isOld = {for (RecRankedGallery row in await service.buildRanking()) row.gallery.gid: row.isOld};
+      expect([isOld[30001], isOld[30005], isOld[29001]], [true, true, false]);
+
+      await service.setOldWorkInterval(0);
+      expect(await rankedGids(), allOf(contains(29001), isNot(contains(30001))));
+    });
+
+    test('are found again after a long pause', () async {
+      addCreators();
+      creators = {
+        20011: ['artist:a'],
+        20021: ['artist:a'],
+      };
+      await syncInitially();
+      expect((await dao.getCandidate(30001))!.source, 'creator:artist:a');
+
+      clock.now = clock.now.add(const Duration(days: 91));
+      siteUploads = [20021];
+      expect(await service.refresh(), RecRunResult.completed);
+      expect(creatorRequests(), [r'feed language:chinese$ artist:"a$"']);
+      for (int gid in siteWorks['artist:a']!) {
+        expect((await dao.getCandidate(gid))?.score, isNotNull, reason: '$gid');
+      }
+      expect(await rankedGids(), unorderedEquals([20021, 30001, 30003]));
+    });
+
+    test('are not looked for by the creators of expired candidates', () async {
+      siteUploads = [20011];
+      creators = {
+        20011: ['artist:c'],
+        20021: ['artist:a'],
+      };
+      await syncInitially();
+      expect(await rankedGids(), [20011]);
+
+      clock.now = clock.now.add(const Duration(days: 40));
+      siteUploads = [20021];
+      recommendSetting.creatorBacklog.value = true;
+      expect(await service.refresh(), RecRunResult.completed);
+      expect(creatorRequests(), [r'feed language:chinese$ artist:"a$"']);
+      expect(await dao.getCandidate(20011), isNull);
+    });
+
+    test('are not needed for the pruning: it happens even if the site refuses the search for them', () async {
+      await syncInitially();
+      clock.now = clock.now.add(const Duration(days: 31));
+      siteUploads = [20021];
+      creators[20021] = ['artist:a'];
+      recommendSetting.creatorBacklog.value = true;
+      onRequest = (request) => request.contains('"') ? throw EHSiteException(type: EHSiteExceptionType.banned, message: 'banned') : null;
+      expect(await service.refresh(), RecRunResult.coolingDown);
+      expect(creatorRequests(), hasLength(1));
+      expect(await dao.getCandidate(20006), isNull);
+      expect(await rankedGids(), [20021]);
+    });
+
+    test('are not looked for if switched off or without a model', () async {
+      addCreators();
+      recommendSetting.oldWorkInterval.value = 0;
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      recommendSetting.oldWorkInterval.value = 10;
+      recommendSetting.creatorBacklog.value = false;
+      expect(await service.refresh(), RecRunResult.completed);
+      expect([creatorRequests(), await dao.getKv(RecKvKeys.creatorCrawled)], [isEmpty, null]);
+
+      recommendSetting.creatorBacklog.value = true;
+      expect(await service.refresh(), RecRunResult.completed);
+      expect(creatorRequests(), hasLength(2));
+
+      await service.resetAll();
+      requests.clear();
+      siteFavorites = siteFavorites.take(29).toList();
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect([service.modelMeta, creatorRequests()], [null, isEmpty]);
+    });
+
+    test('are looked for and scored with the previous model if the training fails', () async {
+      await syncInitially();
+      addCreators();
+      await dao.setKvInt(RecKvKeys.favChanges, 20);
+      trainer = (_) => throw StateError('out of memory');
+      expect(await service.refresh(), RecRunResult.failed);
+      expect(service.lastError, contains('out of memory'));
+      expect((await dao.getCandidate(30001))!.scoredModel, 1);
+    });
+
+    test('are not looked for in a feed that was replaced meanwhile', () async {
+      addCreators();
+      bool changed = false;
+      onRequest = (request) async {
+        if (request == 'gdata' && !changed) {
+          changed = true;
+
+          /// Stays when the feed changes, so there is a creator to look for
+          await service.markOpened(20005);
+          await service.changeFeed(SearchConfig(keyword: 'other'));
+        }
+      };
+      expect(await service.startInitialSync(), RecRunResult.completed);
+      expect(requests.where((request) => request.startsWith('feed')), [
+        r'feed language:chinese$', 'feed other', r'feed other artist:"a$"', r'feed other artist:"b$"', //
+      ]);
+    });
+
+    test('a cancellation ends the run before they are looked for, or before their metadata', () async {
+      addCreators();
+      onRequest = (request) => request.contains('"b') ? service.cancel() : null;
+      expect(await service.startInitialSync(), RecRunResult.cancelled);
+      expect(requests.last, r'feed language:chinese$ artist:"b$"');
+
+      await service.resetAll();
+      onRequest = (_) {};
+      requests.clear();
+      service.addListenerId(RecommendService.rankingId, () => service.phase == RecPhase.scoring ? service.cancel() : null);
+      expect(await service.startInitialSync(), RecRunResult.cancelled);
+      expect([creatorRequests(), await dao.loadModel()], [isEmpty, isNotNull]);
+    });
+
+    test('a switch of the account before they are looked for ends the run', () async {
+      addCreators();
+      service.addListenerId(RecommendService.rankingId, () => service.phase == RecPhase.scoring ? member = 2 : null);
+      expect(await service.startInitialSync().timeout(const Duration(seconds: 30)), RecRunResult.cancelled);
+      expect(creatorRequests(), isEmpty);
+      await service.reloadState();
+      expect([await dao.countFavorites(), await kv(RecKvKeys.memberId)], [0, 2]);
+    });
+
+    test('are looked for by the creators of the 50 best new galleries', () {
+      RecRankedGallery row(int gid, List<String> tags, {bool isOld = false}) =>
+          (gallery: buildRecGallery(gid, tags: tags), score: 0, display: 0, isOld: isOld);
+
+      expect(RecommendService.creatorsToCrawl([]), isEmpty);
+      expect(
+        RecommendService.creatorsToCrawl([
+          row(1, ['artist:old'], isOld: true),
+          row(2, ['female:x', 'artist:b', 'group:g']),
+          row(3, ['artist:a', 'artist:b']),
+          row(4, ['artist:x', 'artist:y', 'artist:z']),
+          row(5, ['group:h']),
+          row(6, []),
+        ]),
+        ['artist:b', 'artist:a', 'group:h'],
+      );
+      expect(
+        RecommendService.creatorsToCrawl([
+          for (int i = 0; i < 100; i++) row(i, ['artist:$i'], isOld: i.isOdd),
+          for (int i = 100; i < 200; i++) row(i, ['artist:$i']),
+        ]),
+        ['artist:0', for (int i = 2; i < 100; i += 2) 'artist:$i'],
+      );
+    });
+
+    group('in the list', () {
+      setUp(() async {
+        siteUploads = List.generate(150, (i) => 20150 - i);
+        creators = {
+          20149: ['artist:a'],
+          20147: ['artist:b'],
+        };
+        siteWorks = {
+          'artist:a': List.generate(9, (i) => 30009 - i),
+          'artist:b': List.generate(9, (i) => 30109 - i),
+        };
+        recommendSetting.creatorBacklog.value = true;
+        await syncInitially();
+      });
+
+      Map<int, int> oldPlaces(List<RecRankedGallery> ranking) => {
+            for (int i = 0; i < ranking.length; i++)
+              if (ranking[i].isOld) ranking[i].gallery.gid: i,
+          };
+
+      void expectSpaced(Iterable<int> places, int distance) {
+        List<int> sorted = places.toList()..sort();
+        for (int i = 1; i < sorted.length; i++) {
+          expect(sorted[i] - sorted[i - 1], greaterThanOrEqualTo(distance), reason: '$sorted');
+        }
+      }
+
+      test('come one in ten places, three of each creator', () async {
+        List<RecRankedGallery> ranking = await service.buildRanking();
+        Map<int, int> places = oldPlaces(ranking);
+        expect(ranking, hasLength(150 + 6));
+        expect(ranking.map((row) => row.gallery.gid).toSet(), hasLength(150 + 6));
+
+        /// The best ones, which are those that look like the favorites
+        expect(places.keys, unorderedEquals([30009, 30007, 30005, 30109, 30107, 30105]));
+        expectSpaced(places.values, 10);
+        expectSpaced([for (int gid in places.keys) if (gid < 30100) places[gid]!], RecConstants.oldWorkCreatorGap);
+        expect({for (int gid in places.keys) (await dao.getCandidate(gid))!.source}, {'creator:artist:a', 'creator:artist:b'});
+      });
+
+      test('blocked ones take no place', () async {
+        localBlockRuleService = _BlockSomeService()..blocked.addAll([30009, 30007]);
+        expect(oldPlaces(await service.buildRanking()).keys, unorderedEquals([30005, 30003, 30001, 30109, 30107, 30105]));
+      });
+
+      test('follow the setting, which the page is told', () async {
+        List<int> before = await rankedGids();
+        int resets = 0;
+        service.addListenerId(RecommendService.resetId, () => resets++);
+
+        await service.setOldWorkInterval(5);
+        expect([resets, recommendSetting.oldWorkInterval.value], [1, 5]);
+        List<RecRankedGallery> ranking = await service.buildRanking();
+        expect(ranking.map((row) => row.gallery.gid), isNot(before));
+        expect(ranking.map((row) => row.gallery.gid), unorderedEquals(before));
+        expectSpaced(oldPlaces(ranking).values, 5);
+
+        await service.setOldWorkInterval(0);
+        expect(resets, 2);
+        expect(oldPlaces(await service.buildRanking()), isEmpty);
+        expect(await rankedGids(), hasLength(150));
+
+        await service.setOldWorkInterval(10);
+        expect(await rankedGids(), before);
+        expect(requests, isEmpty);
+      });
     });
   });
 
@@ -632,13 +922,13 @@ void main() {
       await syncInitially();
 
       RecExplanation liked = (await service.explain(20005))!;
-      expect(liked.positive.first.feature, 't:artist:liked');
+      expect(liked.positive.first.feature, 't:female:liked');
       expect(liked.score, (await dao.getCandidate(20005))!.score);
-      expect((await service.explain(20006))!.negative.map((f) => f.feature), contains('t:artist:other'));
+      expect((await service.explain(20006))!.negative.map((f) => f.feature), contains('t:female:other'));
       expect(await service.explain(99999), isNull);
 
       ({List<RecFeatureWeight> positive, List<RecFeatureWeight> negative}) top = await service.topFeatures(positive: 1, negative: 1);
-      expect([top.positive.single.feature, top.negative.single.feature], ['t:artist:liked', 't:artist:other']);
+      expect([top.positive.single.feature, top.negative.single.feature], ['t:female:liked', 't:female:other']);
     });
   });
 
@@ -878,13 +1168,14 @@ void main() {
   test('settings survive a restart, values without an option are ignored', () async {
     recommendSetting = RecommendSetting(operatingSystem: 'android')..creatorBacklog.value = false;
     expect(jsonDecode(recommendSetting.toConfigString()), {
-      'autoRefresh': true, 'retentionDays': 30, 'maxPagesPerRefresh': 8, 'creatorBacklog': false, 'useCovers': true, 'coversPerRefresh': 300, //
-      'coverModel': null, 'coverBackend': 'cpu', 'coverThreads': 2, //
+      'autoRefresh': true, 'retentionDays': 30, 'maxPagesPerRefresh': 8, 'creatorBacklog': false, 'oldWorkInterval': 10, //
+      'useCovers': true, 'coversPerRefresh': 300, 'coverModel': null, 'coverBackend': 'cpu', 'coverThreads': 2, //
     });
     await recommendSetting.saveAutoRefresh(false);
     await recommendSetting.saveRetentionDays(60);
     await recommendSetting.saveMaxPagesPerRefresh(16);
     await recommendSetting.saveCreatorBacklog(true);
+    await recommendSetting.saveOldWorkInterval(20);
     await recommendSetting.saveUseCovers(false);
     await recommendSetting.saveCoversPerRefresh(600);
     await recommendSetting.saveCoverModel('wd_vit_v3_224');
@@ -898,6 +1189,13 @@ void main() {
     restored.applyBeanConfig('{"retentionDays": 1, "maxPagesPerRefresh": 1000, "coversPerRefresh": 7}');
     expect([restored.retentionDays.value, restored.maxPagesPerRefresh.value, restored.autoRefresh.value], [60, 16, false]);
     expect([restored.useCovers.value, restored.coversPerRefresh.value], [false, 600]);
+
+    restored.applyBeanConfig('{"oldWorkInterval": 7}');
+    expect(restored.oldWorkInterval.value, 20);
+    restored.applyBeanConfig('{"oldWorkInterval": "5"}');
+    expect(restored.oldWorkInterval.value, 20);
+    restored.applyBeanConfig('{"oldWorkInterval": 0}');
+    expect(restored.oldWorkInterval.value, 0);
 
     restored.applyBeanConfig('{"coverModel": 3, "coverBackend": "tpu", "coverThreads": 64}');
     expect([restored.coverModel.value, restored.coverBackend.value, restored.coverThreads.value], ['wd_vit_v3_224', RecCoverBackend.nnapi, 4]);

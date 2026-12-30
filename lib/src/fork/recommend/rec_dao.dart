@@ -23,6 +23,9 @@ typedef RecGidToken = ({int gid, String token});
 /// A cover to embed. [hasFailed]: that was tried before, without success.
 typedef RecCoverTask = ({int gid, String thumb, bool hasFailed});
 
+/// What the order of the list needs to know about a candidate
+typedef RecRankedKey = ({int gid, double score, int posted, int firstSeen, String source});
+
 typedef RecHHDownload = ({int gid, int ts, String resolution});
 
 typedef _Column = ({String name, String type, bool isNullable});
@@ -58,7 +61,20 @@ enum RecCandidateState {
 class RecCandidate {
   static const String feedSource = 'feed';
 
-  static String creatorSource(String tag) => 'creator:$tag';
+  static const String _creatorPrefix = 'creator:';
+
+  static String creatorSource(String tag) => '$_creatorPrefix$tag';
+
+  /// The tag [creatorSource] was called with, null for another source
+  static String? creatorOf(String source) => source.startsWith(_creatorPrefix) ? source.substring(_creatorPrefix.length) : null;
+
+  /// Whether a candidate was already old when it was found by looking for the works of its creator. One of the feed never is an old work,
+  /// whatever its age.
+  static bool isOldWork({required String source, required int posted, required int firstSeen}) =>
+      source.startsWith(_creatorPrefix) && posted < firstSeen - RecConstants.oldWorkAgeSeconds;
+
+  /// The same as [isOldWork] for the candidate c and its gallery g. GLOB because LIKE ignores the case.
+  static const String _isOldWork = "(c.source GLOB '$_creatorPrefix*' AND g.posted < c.first_seen - ${RecConstants.oldWorkAgeSeconds})";
 
   final int gid;
   final String source;
@@ -341,10 +357,16 @@ class RecDao {
   }
 
   /// Just enough of every visible candidate to order them all, load the rows of a page by [getGalleries]
-  Future<List<({int gid, double score, int posted})>> listRankedKeys() async {
+  Future<List<RecRankedKey>> listRankedKeys() async {
     return [
-      for (Map<String, Object?> row in await _select('SELECT c.gid, c.score, g.posted $_ranked'))
-        (gid: row['gid'] as int, score: (row['score'] as num).toDouble(), posted: row['posted'] as int),
+      for (Map<String, Object?> row in await _select('SELECT c.gid, c.score, g.posted, c.first_seen, c.source $_ranked'))
+        (
+          gid: row['gid'] as int,
+          score: (row['score'] as num).toDouble(),
+          posted: row['posted'] as int,
+          firstSeen: row['first_seen'] as int,
+          source: row['source'] as String,
+        ),
     ];
   }
 
@@ -396,7 +418,12 @@ class RecDao {
             TrainingFavorite(item: RecGallery.fromRow(row).item, favedAt: row['faved_at'] as int?, rank: row['position'] as int),
         ],
         favoriteGids: (await allFavoriteGids()).toList(),
-        observedNegatives: await candidates('c.state IN ($_visibleStates) AND c.first_seen < ?', [now - RecConstants.observedNegativeAgeSeconds]),
+
+        /// Not the old works: most of them are never shown, and they are by the creators the user likes most, who would be pushed down
+        observedNegatives: await candidates(
+          'c.state IN ($_visibleStates) AND c.first_seen < ? AND NOT ${RecCandidate._isOldWork}',
+          [now - RecConstants.observedNegativeAgeSeconds],
+        ),
         dismissed: await candidates('c.state = ?', [RecCandidateState.dismissed.code]),
         backgroundGz: backgroundGz,
         now: now,
