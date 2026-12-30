@@ -137,7 +137,8 @@ jobs:
       - name: Test
         run: flutter test
 
-  # Unsigned: Gradle runs code of the app and of every plugin, and none of that may get near the key. See "sign".
+  # Not signed with the fork's key: Gradle runs code of the app and of every plugin, and none of that may get near it.
+  # See "sign".
   android:
     needs: test
     if: inputs.android
@@ -171,7 +172,22 @@ jobs:
       - name: Flutter Pub Get
         run: scripts/fork/retry.sh 3 300 flutter pub get
 
-      # Without android/key.properties Gradle leaves the APK unsigned, see android/app/build.gradle.
+      # Gradle doesn't package a release without a key: "SigningConfig release is missing required property storeFile".
+      # So it gets one that is made here and thrown away with the runner. Nobody can install an update that is signed
+      # with it, and the job "sign" replaces its signature by the fork's, then checks whose certificate the APK has.
+      - name: Make a throwaway key
+        run: |
+          set -euo pipefail
+          PASSWORD=$(openssl rand -hex 16)
+          keytool -genkeypair -alias upload -keyalg RSA -keysize 2048 -validity 2 -dname "CN=throwaway" \
+            -keystore android/app/throwaway-keystore.jks -storepass "$PASSWORD" -keypass "$PASSWORD"
+          {
+            echo "storePassword=$PASSWORD"
+            echo "keyPassword=$PASSWORD"
+            echo "keyAlias=upload"
+            echo "storeFile=throwaway-keystore.jks"
+          } > android/key.properties
+
       # --split-per-abi must stay: it adds 2000 to the arm64 versionCode, dropping it would look like a downgrade
       - name: Build
         id: build
@@ -181,15 +197,8 @@ jobs:
             --split-per-abi --target-platform android-arm64 \
             --build-number $((100000 + GITHUB_RUN_NUMBER)) \
             --dart-define=FORK_BUILD="$GITHUB_RUN_NUMBER" --dart-define=FORK_REPOSITORY="$GITHUB_REPOSITORY"
-          # Gradle calls it "app-arm64-v8a-release-unsigned.apk". Flutter copies it to this directory under the name without
-          # "-unsigned". Should it stop doing that, either name will do.
-          APK=
-          for FILE in build/app/outputs/flutter-apk/app-arm64-v8a-release{,-unsigned}.apk; do
-            if [ -f "$FILE" ]; then
-              APK=$FILE
-            fi
-          done
-          if [ -z "$APK" ]; then
+          APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          if [ ! -f "$APK" ]; then
             echo "::error::the build left no APK where it should be"
             find build/app/outputs -name '*.apk'
             exit 1
@@ -261,8 +270,8 @@ jobs:
             mv unsigned/aligned.apk unsigned/app.apk
           fi
 
-      # Only scheme v2, as Gradle did it: v1 is for Android 6 and older, which the app doesn't run on. By itself apksigner
-      # would add v3, and v4 in a file of its own.
+      # Takes the place of the throwaway signature of the build. Only scheme v2, as Gradle does it: v1 is for Android 6
+      # and older, which the app doesn't run on. By itself apksigner would add v3, and v4 in a file of its own.
       - name: Sign
         env:
           KEYSTORE_BASE64: ${{ secrets.FORK_KEYSTORE_BASE64 }}
