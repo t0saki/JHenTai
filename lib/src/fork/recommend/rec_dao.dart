@@ -760,9 +760,6 @@ class RecDao {
     ];
   }
 
-  /// Also whether the indexes agree with their tables
-  Future<bool> isIntact() async => (await _select('PRAGMA integrity_check(1)')).single.values.single == 'ok';
-
   /// Whether every table has exactly the columns it has in [reference], in any order
   Future<bool> hasColumnsOf(RecDao reference) async {
     for (String table in RecDatabase.tables) {
@@ -874,6 +871,9 @@ class RecDao {
 
   /// Replaces all rows by those of the database in [file]. Only the [RecKvKeys.deviceLocal] stay as they are. [beforeCommit] is a part of it: if
   /// anything fails, everything is as before.
+  ///
+  /// Reads no index of [file], which could be anything: `NOT INDEXED` for the rows, and never `SELECT *`, with which SQLite may copy the content of
+  /// the indexes as it is.
   Future<void> replaceBy(File file, {Future<void> Function()? beforeCommit}) async {
     String deviceLocal = _marks(RecKvKeys.deviceLocal.toList());
 

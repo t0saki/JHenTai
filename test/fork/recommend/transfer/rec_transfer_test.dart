@@ -27,6 +27,8 @@ import 'package:jhentai/src/fork/recommend/rec_site_parsers.dart';
 import 'package:jhentai/src/fork/recommend/rec_training_set.dart';
 import 'package:jhentai/src/fork/recommend/recommend_service.dart';
 import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_data_check.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_database_header.dart';
 import 'package:jhentai/src/fork/recommend/transfer/rec_transfer.dart';
 import 'package:jhentai/src/fork/recommend/transfer/rec_transfer_limits.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -99,7 +101,19 @@ class _HookedDao extends RecDao {
   /// Called when the database was copied for an export, with the directory of the copy
   Future<void> Function(Directory directory)? onCopied;
 
+  /// How often the settings of an import can't be taken out of its record
+  int rewriteFailures = 0;
+
   _HookedDao(super.db);
+
+  @override
+  Future<void> setKvJson(String key, Map<String, dynamic> value) async {
+    if (rewriteFailures > 0 && key == RecKvKeys.pendingImport && !value.containsKey('setting')) {
+      rewriteFailures--;
+      throw SqliteException(13, 'full');
+    }
+    await super.setKvJson(key, value);
+  }
 
   @override
   Future<void> copyTo(File file) async {
@@ -144,6 +158,7 @@ class _Device {
   final List<String?> tested = [];
   void Function(FakeCoverEncoder encoder) onCreateEncoder = (_) {};
   Future<FavoritePage> Function() fetchFavorites = () async => const FavoritePage(rows: [], nextCursor: null);
+  Future<TrainingOutput> Function(TrainingInput input) train = (input) async => trainModel(input);
   int? member = 1;
   late final RecommendService service;
   late final RecCoverBranch branch;
@@ -178,6 +193,8 @@ class _Device {
       coverBranch: branch,
       transfer: buildTransfer(),
       memberId: () => member,
+      loadBackground: () async => encodeBackground([for (int i = 1; i <= 60; i++) {'g': i, 'c': 'Manga', 't': 'x', 'p': 1, 'x': ['artist:other']}]),
+      train: (input) => train(input),
       autoRefreshDelay: const Duration(days: 1),
     );
   }
@@ -934,6 +951,14 @@ void main() {
       expect(jsonDecode(target.config.values[(ConfigEnum.recommendSetting, '')]!)['retentionDays'], 21);
     });
 
+    test('only once, even if they could not be taken out of the record', () async {
+      expect(await import(await export(), onConfirm: () => target.dao.rewriteFailures = 1), isTrue);
+      expect([target.dao.rewriteFailures, await target.dao.getKvJson(RecKvKeys.pendingImport)], [0, contains('setting')]);
+      await target.setting.saveRetentionDays(21);
+      expect(await target.service.refresh(), RecRunResult.completed);
+      expect([target.setting.retentionDays.value, storedKeyword(), await target.dao.getKv(RecKvKeys.pendingImport)], [21, 'mine', null]);
+    });
+
     test('those of another import count, even if the first one was never finished', () async {
       target.config.failingKey = ConfigEnum.recommendSetting;
       expect(await import(await export(), onConfirm: () => target.config.failures = 1), isTrue);
@@ -1179,6 +1204,29 @@ void main() {
       expect(await target.dump(), before);
     });
 
+    test('when no file can be created', () async {
+      Matcher isCode(String detail) => throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.storage, detail)));
+      void setMode(String mode, String path) => expect(Process.runSync('chmod', [mode, path]).exitCode, 0);
+      File file = await export();
+
+      /// The new database, in a directory that takes no more
+      RecTransfer transfer = target.buildTransfer(openDatabase: (file, {required isReadOnly}) {
+        if (!isReadOnly) {
+          setMode('500', file.parent.path);
+          addTearDown(() => file.parent.existsSync() ? setMode('700', file.parent.path) : null);
+        }
+        return openForeignRecDatabase(file, isReadOnly: isReadOnly, isolateSetup: useHostSqlite);
+      });
+      await expectLater(transfer.check(file, member: 1), isCode('SQLite 14'));
+
+      /// The journal of the live one
+      Map<String, Object> before = await target.dump();
+      addTearDown(() => setMode('755', target.root.path));
+      await expectLater(import(file, onConfirm: () => setMode('555', target.root.path)), isCode('SQLite 1544'));
+      setMode('755', target.root.path);
+      expect(await target.dump(), before);
+    });
+
     test('but not if something can not be read', () async {
       Matcher isOther = throwsA(isA<RecTransferException>().having((e) => [e.reason, e.detail], 'reason', [RecTransferError.other, startsWith('File: ')]));
       File file = await export();
@@ -1369,11 +1417,9 @@ void main() {
         ['CREATE VIEW more AS SELECT 1'],
         ['ANALYZE'],
 
-        /// The right names, but no table, or another index
+        /// The right names, but no table
         ['DROP TABLE rec_hh', "CREATE VIEW rec_hh AS SELECT 1 AS gid, 2 AS ts, 'x' AS resolution"],
         ['DROP TABLE rec_hh', 'CREATE VIRTUAL TABLE rec_hh USING fts5(gid, ts, resolution)'],
-        ['DROP INDEX rec_gallery_posted', 'CREATE INDEX rec_gallery_posted ON rec_gallery (hex(zeroblob(posted)))'],
-        ['DROP INDEX rec_gallery_posted', 'CREATE INDEX rec_gallery_posted ON rec_gallery (posted) WHERE hex(zeroblob(posted)) > 1'],
         ['DROP TABLE rec_hh', 'CREATE TABLE rec_hh (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL, resolution TEXT NOT NULL CHECK (length(resolution) > 0))'],
         ['DROP TABLE rec_hh', "CREATE TABLE rec_hh (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL, resolution TEXT GENERATED ALWAYS AS ('x') STORED)"],
         ['DROP TABLE rec_hh', "CREATE TABLE rec_hh (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL, resolution TEXT as ('x'))"],
@@ -1391,6 +1437,10 @@ void main() {
         execute('ALTER TABLE x RENAME TO rec_hh');
         execute('DROP INDEX rec_gallery_posted');
         execute('CREATE INDEX "rec_gallery_posted"\n  ON "rec_gallery"("posted" ASC)');
+
+        /// Nothing uses an index of the file, whatever it consists of
+        execute('DROP INDEX rec_candidate_state_score');
+        execute('CREATE INDEX rec_candidate_state_score ON rec_candidate (hex(zeroblob(gid * 0))) WHERE hex(zeroblob(gid * 0)) > 1');
       });
       expect(await import(zip(changed)), isTrue);
       expect(await target.dao.getHHDownload(1), isNotNull);
@@ -1449,8 +1499,21 @@ void main() {
           expect(database.select('PRAGMA quick_check').single.values.single, 'ok');
           expect(database.select('SELECT 1 FROM rec_kv WHERE k = ?', [row.$1]), isEmpty);
           database.dispose();
-          await expectRefused(zip(changed), RecTransferError.damaged);
+
+          /// What counts is the row
+          await expectRefused(zip(changed), row.$1 == 'member_id' ? RecTransferError.otherAccount : RecTransferError.damaged);
         }
+
+        /// A good one comes along
+        late int page;
+        Map<String, Uint8List> changed = withDatabase(entries, (_) {});
+        Database database = sqlite3.open(p.join(root.path, 'changed.sqlite'));
+        page = database.select("SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_rec_kv_1'").single['rootpage'] as int;
+        database.dispose();
+        Uint8List bytes = changed['fork_recommend.sqlite']!;
+        bytes[latin1.decode(bytes).indexOf('feed_high_water', (page - 1) * 4096)]++;
+        expect(await import(zip(changed)), isTrue);
+        expect(await target.dao.getKv(RecKvKeys.feedHighWater), '3001');
       });
     });
 
@@ -1472,6 +1535,7 @@ void main() {
         const RecTransferLimits limits = RecTransferLimits();
         expect([limits.databaseSize, limits.rows, limits.weights, limits.featureSize, limits.featuresSize], [1 << 30, 2000000, 1000000, 4096, 64 << 20]);
         expect([limits.kvRows, limits.kvSize, limits.valueSize], [1000, 1 << 20, 1 << 16]);
+        expect([limits.contentRatio, limits.contentSlack, limits.schemaRows, limits.schemaSize], [4, 1 << 20, 100, 1 << 14]);
       });
 
       test('rows of every table', () async {
@@ -1545,30 +1609,25 @@ void main() {
       expect(stopwatch.elapsed, lessThan(const Duration(seconds: 5)));
     });
 
-    test('with an object that only the structure check finds is refused', () async {
-      /// The page of an index, which nothing else reads
-      late int page;
-      late int pageSize;
-      withDatabase(entries, (_) {
-        Database database = sqlite3.open(p.join(root.path, 'changed.sqlite'));
-        page = database.select("SELECT rootpage FROM sqlite_master WHERE name = 'rec_gallery_posted'").single['rootpage'] as int;
-        pageSize = database.select('PRAGMA page_size').single['page_size'] as int;
-        database.dispose();
-      });
-      Uint8List damaged = Uint8List.fromList(entries['fork_recommend.sqlite']!);
+    test('is only read, and only copied after its size is known', () async {
+      List<(String, bool)> opened = [];
+      RecTransfer build(RecTransferLimits limits) => target.buildTransfer(
+            limits: limits,
+            openDatabase: (file, {required isReadOnly}) {
+              opened.add((p.basename(file.path), isReadOnly));
+              return openForeignRecDatabase(file, isReadOnly: isReadOnly, isolateSetup: useHostSqlite);
+            },
+          );
+      RecTransfer transfer = build(const RecTransferLimits());
+      await transfer.discard(await transfer.check(zip(entries), member: 1));
+      expect(opened, [('fork_recommend.sqlite', true), ('staging.sqlite', false)]);
 
-      /// The number of cells
-      damaged[(page - 1) * pageSize + 4] ^= 1;
-      File file = zip({...entries, 'fork_recommend.sqlite': damaged});
-      await expectRefused(file, RecTransferError.damaged);
-
-      /// The limits come first, the check of the structure may take long with something larger
-      Matcher throwsDetail(String detail) => throwsA(isA<RecTransferException>().having((e) => e.detail, 'detail', detail));
-      await expectLater(target.buildTransfer().check(file, member: 1), throwsDetail('structure of the database'));
-      await expectLater(target.buildTransfer(limits: const RecTransferLimits(rows: 4)).check(file, member: 1), throwsDetail('size'));
+      opened.clear();
+      await expectLater(build(const RecTransferLimits(rows: 4)).check(zip(entries), member: 1), throwsTransfer(RecTransferError.damaged));
+      expect(opened, [('fork_recommend.sqlite', true)]);
     });
 
-    group('may lead to the same pages again and again:', () {
+    group('may have any structure:', () {
       /// A page of a table that leads to [children]
       Uint8List interiorPage(List<int> children, {required int pageSize, int start = 0}) {
         Uint8List page = Uint8List(pageSize);
@@ -1588,6 +1647,21 @@ void main() {
           ..setUint32(start + 8, children.last);
         return page;
       }
+
+      /// [depth] pages, the first one of which gets the number [first]. Each leads to [target] and to the next one.
+      List<Uint8List> chain(int depth, {required int target, required int first, required int pageSize, required bool isIndex}) => [
+            for (int i = 0; i < depth; i++)
+              if (isIndex)
+                /// With one row of two small numbers
+                Uint8List(pageSize)
+                  ..setAll(0, [2, 0, 0, 0, 1])
+                  ..setAll(5, _uint16(pageSize - 10))
+                  ..setAll(8, _uint32(i + 1 < depth ? first + i + 1 : target))
+                  ..setAll(12, _uint16(pageSize - 10))
+                  ..setAll(pageSize - 10, [..._uint32(target), 5, 3, 1, 1, 1, 1])
+              else
+                interiorPage([target, i + 1 < depth ? first + i + 1 : target], pageSize: pageSize),
+          ];
 
       /// [database] with [pages] behind its own
       Uint8List append(Uint8List database, List<Uint8List> pages) {
@@ -1609,11 +1683,11 @@ void main() {
         return (page: page, pageSize: pageSize);
       }
 
-      Future<void> expectRefusedAtOnce(Uint8List database, String detail) async {
+      Future<void> expectRefusedAtOnce(Uint8List database, Object detail) async {
         File file = zip({...entries, 'fork_recommend.sqlite': database});
         await expectLater(
           target.buildTransfer(limits: const RecTransferLimits(rows: 10000)).check(file, member: 1).timeout(const Duration(seconds: 20)),
-          throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.damaged, detail))),
+          throwsA(isA<RecTransferException>().having((e) => [e.reason, e.detail], 'reason', [RecTransferError.damaged, detail])),
         );
       }
 
@@ -1651,18 +1725,180 @@ void main() {
         int number = database.length ~/ pageSize + 1;
         Uint8List result = append(database, [list, row, ...levels(number + 1, first: number + 2, pageSize: pageSize)]);
         result.setRange(100, pageSize, interiorPage([number, number + 13], pageSize: pageSize, start: 100), 100);
-        await expectRefusedAtOnce(result, 'not a database of the recommender');
+        await expectRefusedAtOnce(result, 'list of tables');
+      });
+
+      /// The root of [name] with its content moves behind a chain of pages
+      Uint8List deepen(Uint8List database, String name, {required int depth, required bool isIndex}) {
+        ({int page, int pageSize}) old = rootOf(name);
+        int start = (old.page - 1) * old.pageSize;
+        int moved = database.length ~/ old.pageSize + 1;
+        List<Uint8List> pages = chain(depth, target: moved, first: moved + 1, pageSize: old.pageSize, isIndex: isIndex);
+        Uint8List result = append(database, [Uint8List.sublistView(database, start, start + old.pageSize), ...pages]);
+        return result..setAll(start, chain(1, target: moved + 1, first: 0, pageSize: old.pageSize, isIndex: isIndex).single);
+      }
+
+      /// Its rows arrive whatever else is wrong with it
+      Future<void> expectImported(Uint8List database) async {
+        Map<String, List<Map<String, Object?>>> expected = await source.dump();
+        expect(await import(zip({...entries, 'fork_recommend.sqlite': database})), isTrue);
+        Map<String, List<Map<String, Object?>>> actual = await target.dump();
+        for (String table in RecDatabase.tables.where((table) => table != 'rec_kv')) {
+          expect(actual[table], expected[table], reason: table);
+        }
+        expect(await target.dao.getKv(RecKvKeys.feedHighWater), '3001');
+      }
+
+      test('a damaged index does not matter', () async {
+        Uint8List database = withDatabase(entries, (_) {})['fork_recommend.sqlite']!;
+        for (String name in ['rec_gallery_posted', 'rec_candidate_state_score', 'sqlite_autoindex_rec_kv_1', 'sqlite_autoindex_rec_weight_1']) {
+          ({int page, int pageSize}) index = rootOf(name);
+          database.fillRange((index.page - 1) * index.pageSize, index.page * index.pageSize, 0x55);
+        }
+        await expectImported(database);
+      });
+
+      test('nor does one so deep that a check of it would end the app', () async {
+        Uint8List database = withDatabase(entries, (_) {})['fork_recommend.sqlite']!;
+        await expectImported(deepen(database, 'rec_gallery_posted', depth: 5000, isIndex: true));
+      });
+
+      test('a table as deep is an error', () async {
+        Uint8List database = withDatabase(entries, (_) {})['fork_recommend.sqlite']!;
+
+        /// The rows are there once more on every level
+        await expectRefusedAtOnce(deepen(database, 'rec_hh', depth: 10, isIndex: false), 'SQLite 1555');
+
+        /// SQLite goes down 20 levels at most
+        await expectRefusedAtOnce(deepen(database, 'rec_hh', depth: 5000, isIndex: false), 'SQLite 11');
+      });
+
+      test('a table that is an index tree is one like the others', () async {
+        Uint8List database = withDatabase(entries, (execute) {
+          execute('CREATE TABLE x (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL, resolution TEXT NOT NULL) WITHOUT ROWID');
+          execute('INSERT INTO x SELECT * FROM rec_hh');
+          execute('DROP TABLE rec_hh');
+          execute('ALTER TABLE x RENAME TO rec_hh');
+        })['fork_recommend.sqlite']!;
+        await expectImported(database);
+        await expectRefusedAtOnce(deepen(database, 'rec_hh', depth: 5000, isIndex: true), 'SQLite 11');
+      });
+
+      test('the pages of a table twice, or those of another table', () async {
+        Uint8List database = withDatabase(entries, (_) {})['fork_recommend.sqlite']!;
+        ({int page, int pageSize}) table = rootOf('rec_hh');
+        int start = (table.page - 1) * table.pageSize;
+        int moved = database.length ~/ table.pageSize + 1;
+        Uint8List twice = append(database, [Uint8List.sublistView(database, start, start + table.pageSize)])
+          ..setAll(start, interiorPage([moved, moved], pageSize: table.pageSize));
+
+        /// The primary key of the copy
+        await expectRefusedAtOnce(twice, 'SQLite 1555');
+        Uint8List other = Uint8List.fromList(database)..setAll(start, interiorPage([rootOf('rec_favorite').page], pageSize: table.pageSize));
+
+        /// A token isn't a time, and the last column has no value
+        await expectRefusedAtOnce(other, startsWith('SQLite '));
+      });
+
+      test('a long value whose pages lead to each other', () async {
+        Uint8List database = withDatabase(entries, (execute) => execute("INSERT INTO rec_kv VALUES ('long', '${'y' * 20000}')"))['fork_recommend.sqlite']!;
+        const int pageSize = 4096;
+        List<int> pages = [
+          for (int page = 1; page * pageSize < database.length; page++)
+            if (latin1.decode(database.sublist(page * pageSize + 4, page * pageSize + 12)) == 'yyyyyyyy') page + 1,
+        ];
+        expect(pages, hasLength(greaterThan(3)));
+
+        /// The first one that isn't the last leads to itself
+        int start = (pages.first - 1) * pageSize;
+        database.setAll(start, _uint32(pages.first));
+        await expectImported(database);
+
+        /// As long as the row says, and no longer
+        expect(await target.dao.getKv('long'), hasLength(20000));
+      });
+    });
+
+    group('is only opened if its list of tables is like a real one:', () {
+      Future<void> expectNotOpened(Uint8List database, String detail, {RecTransferLimits limits = const RecTransferLimits()}) async {
+        List<String> opened = [];
+        RecTransfer transfer = target.buildTransfer(limits: limits, openDatabase: (file, {required isReadOnly}) {
+          opened.add(file.path);
+          return openForeignRecDatabase(file, isReadOnly: isReadOnly, isolateSetup: useHostSqlite);
+        });
+        await expectLater(
+          transfer.check(zip({...entries, 'fork_recommend.sqlite': database}), member: 1),
+          throwsA(isA<RecTransferException>().having((e) => (e.reason, e.detail), 'reason', (RecTransferError.damaged, detail))),
+        );
+        expect(opened, isEmpty);
+      }
+
+      test('no statistics, which SQLite reads at once and as a whole', () async {
+        for (String name in ['sqlite_stat1', 'SQLITE_Stat4']) {
+          await expectNotOpened(withDatabase(entries, (execute) {
+            execute('CREATE TABLE abcdefghijkl (tbl, idx, stat)');
+            execute('PRAGMA writable_schema = ON');
+            execute("UPDATE sqlite_master SET name = '$name', tbl_name = '$name', sql = 'CREATE TABLE $name (tbl, idx, stat)' WHERE name = 'abcdefghijkl'");
+          })['fork_recommend.sqlite']!, 'statistics');
+        }
+      });
+
+      test('no row that goes on on other pages', () async {
+        await expectNotOpened(withDatabase(entries, (execute) => execute("CREATE TABLE more (a DEFAULT '${'x' * 61000}')"))['fork_recommend.sqlite']!, 'list of tables');
+      });
+
+      test('nor one that only does because a part of every page is reserved', () async {
+        File file = File(p.join(root.path, 'list.sqlite'));
+        sqlite3.open(file.path)
+          ..execute("CREATE TABLE more (a DEFAULT '${'x' * 3800}')")
+          ..dispose();
+        expect(await readRecDatabaseHeader(file, const RecTransferLimits()), 0);
+        file.writeAsBytesSync(file.readAsBytesSync()..[20] = 255);
+        await expectLater(readRecDatabaseHeader(file, const RecTransferLimits()), throwsA(isA<RecDataException>()));
+      });
+
+      test('few rows', () async {
+        Uint8List database = entries['fork_recommend.sqlite']!;
+        Database file = sqlite3.open((File(p.join(root.path, 'list.sqlite'))..writeAsBytesSync(database)).path);
+        Row list = file.select('SELECT COUNT(*) AS n, SUM(octet_length(sql)) AS size FROM sqlite_master').single;
+        file.dispose();
+        expect([list['n'], list['size']], [11, lessThan(2500)]);
+        RecTransfer transfer = target.buildTransfer(limits: const RecTransferLimits(schemaRows: 11));
+        await transfer.discard(await transfer.check(zip(entries), member: 1));
+        await expectNotOpened(database, 'list of tables', limits: const RecTransferLimits(schemaRows: 10));
+        await expectNotOpened(database, 'list of tables', limits: const RecTransferLimits(schemaSize: 1000));
+
+        /// Any number of rows may have the same bytes. SQLite accepts them if they are about an index it has made itself.
+        ByteData data = ByteData.sublistView(Uint8List.fromList(database));
+        int rows = data.getUint16(103);
+        int row = [for (int i = 0; i < rows; i++) data.getUint16(108 + 2 * i)]
+            .firstWhere((position) => latin1.decode(database.sublist(position, position + 40)).contains('sqlite_autoindex_rec_kv_1'));
+        for (int i = rows; i < 101; i++) {
+          data.setUint16(108 + 2 * i, row);
+        }
+        data.setUint16(103, 101);
+        await expectNotOpened(data.buffer.asUint8List(), 'list of tables');
+      });
+
+      test('nothing that leads out of the page', () async {
+        for ((int, List<int>) change in [
+          (108, [0xff, 0xff]), (108, [0x0f, 0xff]), (16, [0, 0]), (56, [0, 0, 0, 2]), (103, [255, 255]), //
+        ]) {
+          await expectNotOpened(Uint8List.fromList(entries['fork_recommend.sqlite']!)..setAll(change.$1, change.$2), 'list of tables');
+        }
+        for (int length in [0, 99, 100]) {
+          await expectNotOpened(entries['fork_recommend.sqlite']!.sublist(0, length), 'not a database');
+        }
       });
     });
 
     test('may not say much more than it holds', () async {
-      /// Rows from before a column was added have its default value, which is stored once. Its length lets nearly all of the definition go to
-      /// other pages, so that the list of tables still has a single one.
+      /// Rows from before a column was added have its default value, which is stored once, here in the list of tables
       File file = zip(withDatabase(entries, (execute) {
         execute('DROP TABLE rec_hh');
         execute('CREATE TABLE rec_hh (gid INTEGER PRIMARY KEY, ts INTEGER NOT NULL)');
-        execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO rec_hh SELECT i, 1 FROM n');
-        execute("ALTER TABLE rec_hh ADD COLUMN resolution TEXT NOT NULL DEFAULT '${'x' * 61780}'");
+        execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO rec_hh SELECT i, 1 FROM n');
+        execute("ALTER TABLE rec_hh ADD COLUMN resolution TEXT NOT NULL DEFAULT '${'x' * 1300}'");
       }));
       await expectLater(
         target.buildTransfer().check(file, member: 1),
@@ -1714,6 +1950,11 @@ void main() {
         for ((Object, RecTransferError) row in [
           (SqliteException(13, 'x'), RecTransferError.storage),
           (SqliteException(10 | (3 << 8), 'x'), RecTransferError.storage),
+          (SqliteException(14, 'x'), RecTransferError.storage),
+          (rolledBack(SqliteException(14 | (2 << 8), 'x')), RecTransferError.storage),
+          (SqliteException(8 | (6 << 8), 'x'), RecTransferError.storage),
+          (SqliteException(8, 'x'), RecTransferError.damaged),
+          (SqliteException(8 | (4 << 8), 'x'), RecTransferError.damaged),
           (rolledBack(SqliteException(13, 'x')), RecTransferError.storage),
           (rolledBack(const FileSystemException('x')), RecTransferError.storage),
           (const FileSystemException('x', '/secret'), RecTransferError.storage),
@@ -1749,7 +1990,7 @@ void main() {
         ('model_meta', '{"version": 1, ${meta.replaceFirst('1', '99999999999999')}}'),
         ('model_version', 'x'), ('fav_full_seq', 'x'), ('fav_changes', ''), ('feed_high_water', '1.5'), ('member_id', 'me'), ('cover_head_version', 'x'),
         ('last_refresh_at', '99999999999999'), ('fav_full_done_at', '-1'),
-        ('fav_full_order', 'random'), ('creator_crawled', '[]'), ('creator_crawled', '{"x": [[]]}'), ('creator_crawled', '{"x": "1"}'), ('creator_crawled', '{"x": null}'),
+        ('fav_full_order', 'random'), ('creator_crawled', '[]'), ('creator_crawled', '{"x": [[]]}'), ('creator_crawled', '{"x": "1"}'), ('creator_crawled', '{"x": null}'), ('creator_crawled', '{"x": 1.5}'),
         ('cover_head_meta', '{}'), ('cover_head_meta', '{"model": 5}'), ('cover_head_meta', '{"model": "$testModelId"}'), ('cover_head_meta', '{"model": "unknown"}'),
         ('cover_head_meta', '{"model": "$testModelId", "version": 1, "trainedAt": 99999999999999, $headMeta}'),
         ('cover_head_vectors', '?'), ('cover_head_vectors', 'AAAA'), for (double x in [double.nan, double.infinity])
@@ -1900,6 +2141,33 @@ void main() {
       expect([await target.dao.countFavorites(), RecFeedConfig.parse(target.feed!).keyword], [4, 'edited']);
     });
 
+    test('a refresh that waits for another run is dropped as well', () async {
+      File file = await export();
+      const int count = RecConstants.minPositives;
+      await target.dao.upsertFavorites([for (int i = 0; i < count; i++) RecFavorite(gid: 50000 + i, token: 't', seq: i)]);
+      await target.dao.upsertGalleries([for (int i = 0; i < count; i++) buildRecGallery(50000 + i, tags: ['artist:x'])]);
+      Completer<void> training = Completer();
+      Completer<void> end = Completer();
+      target.train = (input) async {
+        training.complete();
+        await end.future;
+        return trainModel(input);
+      };
+      late Future<RecRunResult> retrain;
+      late Future<RecRunResult> refresh;
+      expect(
+        await import(file, onConfirm: () async {
+          retrain = target.service.retrain();
+          await training.future;
+          refresh = target.service.refresh();
+          Timer(const Duration(milliseconds: 100), end.complete);
+        }),
+        isTrue,
+      );
+      page.complete(const FavoritePage(rows: [], nextCursor: null));
+      expect([await retrain, await refresh, requested.isCompleted], [RecRunResult.cancelled, RecRunResult.cancelled, false]);
+    });
+
     test('one that began while the user was asked goes on if the user does not want the import', () async {
       File file = await export();
       late Future<RecRunResult> run;
@@ -1924,5 +2192,9 @@ void main() {
     });
   });
 }
+
+List<int> _uint16(int value) => [value >> 8 & 255, value & 255];
+
+List<int> _uint32(int value) => [..._uint16(value >> 16), ..._uint16(value & 0xffff)];
 
 void _limitPages(Database database) => database.execute('PRAGMA max_page_count = 60');

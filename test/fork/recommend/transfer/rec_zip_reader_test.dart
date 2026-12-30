@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_transfer.dart';
 import 'package:jhentai/src/fork/recommend/transfer/rec_zip_reader.dart';
 import 'package:path/path.dart' as p;
 
@@ -91,6 +92,38 @@ void main() {
     }
   });
 
+  test('a file that can not be read any more is no damaged one, and no full storage', () {
+    File file = File(p.join(directory.path, 'a.zip'))..writeAsBytesSync(zip({'a': random}, isStored: true));
+    for (String broken in ['length', 'setPosition', 'read']) {
+      _BrokenFile opened = _BrokenFile(file.openSync());
+      RecZipReader open() => IOOverrides.runZoned(() => RecZipReader(file.path), createFile: (_) => _FileOf(opened));
+      Matcher throwsRead = throwsA(isA<RecZipReadException>());
+      if (broken == 'length') {
+        opened.broken = broken;
+        expect(open, throwsRead);
+      } else {
+        /// In the middle of an entry
+        RecZipReader reader = open();
+        int written = 0;
+        expect(
+          () => reader.extract(reader.entries.single, (bytes) {
+            written += bytes.length;
+            opened.broken = broken;
+          }, maxSize: 1 << 20),
+          throwsRead,
+        );
+        expect(written, inExclusiveRange(0, random.length));
+      }
+      opened.file.closeSync();
+    }
+    expect(RecTransfer.isStorageError(const RecZipReadException(FileSystemException('x'))), isFalse);
+
+    /// What can't be written gets out as it is
+    read(zip({'a': random}), (reader) {
+      expect(() => reader.extract(reader.entries.single, (_) => throw const FileSystemException('full'), maxSize: 1 << 20), throwsA(isA<FileSystemException>()));
+    });
+  });
+
   test('random damage never leads to anything else than this exception', () {
     Uint8List intact = zip({'a': utf8.encode('text' * 20), 'b': random.sublist(0, 200)});
     Random damage = Random(1);
@@ -110,4 +143,37 @@ void main() {
       }
     }
   });
+}
+
+class _FileOf extends Fake implements File {
+  final RandomAccessFile opened;
+
+  _FileOf(this.opened);
+
+  @override
+  RandomAccessFile openSync({FileMode mode = FileMode.read}) => opened;
+}
+
+/// Like one on a card that was taken out
+class _BrokenFile extends Fake implements RandomAccessFile {
+  final RandomAccessFile file;
+
+  /// Which call fails from now on
+  String? broken;
+
+  _BrokenFile(this.file);
+
+  T _call<T>(String name, T Function() action) => broken == name ? throw FileSystemException('$name failed', '/secret') : action();
+
+  @override
+  int lengthSync() => _call('length', file.lengthSync);
+
+  @override
+  void setPositionSync(int position) => _call('setPosition', () => file.setPositionSync(position));
+
+  @override
+  Uint8List readSync(int count) => _call('read', () => file.readSync(count));
+
+  @override
+  void closeSync() {}
 }

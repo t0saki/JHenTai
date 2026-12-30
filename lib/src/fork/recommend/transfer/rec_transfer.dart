@@ -19,6 +19,7 @@ import 'package:jhentai/src/fork/recommend/rec_feed_config.dart';
 import 'package:jhentai/src/fork/recommend/rec_feed_crawl.dart';
 import 'package:jhentai/src/fork/recommend/recommend_setting.dart';
 import 'package:jhentai/src/fork/recommend/transfer/rec_data_check.dart';
+import 'package:jhentai/src/fork/recommend/transfer/rec_database_header.dart';
 import 'package:jhentai/src/fork/recommend/transfer/rec_transfer_limits.dart';
 import 'package:jhentai/src/fork/recommend/transfer/rec_zip_reader.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -566,23 +567,23 @@ class RecTransfer {
 
   /// Copies the rows of [foreign] into the new database [staging] and checks them there, then only that one is used. In the tables of the file the
   /// same query could find other rows than a copy takes, by another collation or a manipulated index. [foreign] is deleted.
+  ///
+  /// Nothing checks the structure of [foreign], eg: by `PRAGMA integrity_check`. That goes through the indexes as well, and with one that is some
+  /// thousand levels deep it ends the app by a stack overflow. It isn't needed either: that the file is as it was exported is known by the checksum
+  /// of the archive, and only the rows of its tables are read, up to a limit and without the indexes. What is wrong with them is an error of the
+  /// copy or is found in [staging].
   Future<({int favorites, List<({String model, int count})> covers})> _checkDatabase(File foreign, File staging, {required int member}) async {
-    int? schemaVersion = await _readSchemaVersion(foreign);
-    if (schemaVersion == null) {
-      throw const RecTransferException(RecTransferError.damaged, detail: 'not a database of the recommender');
-    }
-    if (schemaVersion > RecDatabase.currentVersion) {
-      throw RecTransferException(RecTransferError.newerVersion, detail: 'schema $schemaVersion');
-    }
-
-    /// No older version could export, 2 is the first one. Once there is a version 3, files of version 2 have to be accepted here: never bring the
-    /// file itself up to date, which would work with its values before they are checked, but copy its tables and do it in [staging].
-    if (schemaVersion < RecDatabase.currentVersion) {
-      throw const RecTransferException(RecTransferError.damaged, detail: 'schema version');
-    }
-
     void require(bool condition, String what) => condition ? null : throw RecDataException(what);
     try {
+      int schemaVersion = await readRecDatabaseHeader(foreign, limits);
+      if (schemaVersion > RecDatabase.currentVersion) {
+        throw RecTransferException(RecTransferError.newerVersion, detail: 'schema $schemaVersion');
+      }
+
+      /// No older version could export, 2 is the first one. Once there is a version 3, files of version 2 have to be accepted here: never bring the
+      /// file itself up to date, which would work with its values before they are checked, but copy its tables and do it in [staging].
+      require(schemaVersion == RecDatabase.currentVersion, 'schema version');
+
       /// The first query checks the schema
       int fileSize = await foreign.length();
       await _useDatabase(foreign, isReadOnly: true, (dao) async {
@@ -590,7 +591,6 @@ class RecTransfer {
 
         /// Before anything that loads values
         require(await dao.isWithin(limits, fileSize: fileSize), 'size');
-        require(await dao.isIntact(), 'structure of the database');
       });
       return await _useDatabase(staging, isReadOnly: false, (dao) async {
         await dao.replaceBy(foreign);
@@ -616,11 +616,17 @@ class RecTransfer {
 
   /// Whether [e] says that there is no room for something, or that it can't be written. What is only read has errors of its own, see
   /// [RecZipReadException] and [_checkInstalled].
+  ///
+  /// That a database can't be opened is one as well: all of them were just written by this app, so what can't be created is a new one or its journal.
   static bool isStorageError(Object e) {
     Object cause = _causeOf(e);
     const int ioError = 10;
     const int full = 13;
-    return cause is FileSystemException || (cause is SqliteException && (cause.resultCode == ioError || cause.resultCode == full));
+    const int cantOpen = 14;
+    const int readOnlyDirectory = 8 | 6 << 8;
+    return cause is FileSystemException ||
+        (cause is SqliteException &&
+            (const {ioError, full, cantOpen}.contains(cause.resultCode) || cause.extendedResultCode == readOnlyDirectory));
   }
 
   Future<T> _useDatabase<T>(File file, Future<T> Function(RecDao dao) action, {required bool isReadOnly}) async {
@@ -630,26 +636,6 @@ class RecTransfer {
     } finally {
       await dao.close();
     }
-  }
-
-  /// What `PRAGMA user_version` returns, read from the header: nothing is known about the file yet. Null if it isn't a database of this app.
-  static Future<int?> _readSchemaVersion(File file) async {
-    const int versionPosition = 60;
-
-    /// Type of the first page, which holds the list of tables. If that isn't all of it, the page leads to others, and those may lead to each other:
-    /// SQLite reads the list when it opens the file and would never come to an end. The real one is less than half a page long.
-    const int pageTypePosition = 100;
-    const int leaf = 0x0d;
-
-    BytesBuilder header = BytesBuilder();
-    await for (List<int> bytes in file.openRead(0, pageTypePosition + 1)) {
-      header.add(bytes);
-    }
-    Uint8List bytes = header.takeBytes();
-    bool isDatabase = bytes.length == pageTypePosition + 1 &&
-        latin1.decode(bytes.sublist(0, 16)) == 'SQLite format 3\x00' &&
-        bytes[pageTypePosition] == leaf;
-    return isDatabase ? ByteData.sublistView(bytes).getInt32(versionPosition) : null;
   }
 
   Future<void> _checkModel(File archive, RecCoverModelSpec model, File target) async {

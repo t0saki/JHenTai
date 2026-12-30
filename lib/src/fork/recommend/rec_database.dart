@@ -42,24 +42,20 @@ class RecDatabase extends GeneratedDatabase {
 
   static final RegExp _definition = RegExp(r'CREATE (TABLE|INDEX) IF NOT EXISTS (\w+)');
 
-  /// Constraints and generated columns are expressions, which may take as long as they like whenever SQLite checks or reads the table
+  /// Constraints and generated columns are expressions, which may take as long as they like whenever SQLite writes or reads the table
   static final RegExp _expression = RegExp(r'\b(CHECK|GENERATED|AS)\b', caseSensitive: false);
 
   /// Throws a [StateError] if there is anything in [database] that no version of this app has created: other tables and indexes, triggers,
   /// views, virtual tables. Doesn't notice if some are missing.
   ///
-  /// How the known ones are defined isn't compared: their rows are copied into tables of this app before anything relies on that. They only must
-  /// not contain expressions.
+  /// How the known ones are defined isn't compared: their rows are copied into tables of this app before anything relies on that. The tables only
+  /// must not contain expressions, the indexes are never used.
   static void _checkSchema(Database database) {
     Map<String, String> known = {
       for (String statement in _schema)
         if (_definition.firstMatch(statement) case RegExpMatch match) match.group(2)!: match.group(1)!.toLowerCase(),
     };
 
-    /// It could not be attached to the database of the app
-    if (database.select('PRAGMA encoding').single.values.single != 'UTF-8') {
-      throw StateError('The database has another encoding');
-    }
     for (Row row in database.select('SELECT type, name, tbl_name, sql FROM sqlite_master')) {
       String type = row['type'] as String;
       String name = row['name'] as String;
@@ -71,19 +67,11 @@ class RecDatabase extends GeneratedDatabase {
       }
       bool isExpected = sql != null &&
           known[name] == type &&
-          (type == 'table' ? sql.startsWith('CREATE TABLE ') && !_expression.hasMatch(sql) : _isPlainIndex(database, name, table: '${row['tbl_name']}'));
+          (type == 'index' || (sql.startsWith('CREATE TABLE ') && !_expression.hasMatch(sql)));
       if (!isExpected) {
         throw StateError('The database contains something unknown');
       }
     }
-  }
-
-  /// Whether it only consists of columns of [table], for all rows
-  static bool _isPlainIndex(Database database, String name, {required String table}) {
-    /// A column number of -2 is an expression, -1 the row itself
-    return tables.contains(table) &&
-        database.select('SELECT partial FROM pragma_index_list(?) WHERE name = ?', [table, name]).single['partial'] == 0 &&
-        database.select('SELECT cid FROM pragma_index_xinfo(?)', [name]).every((row) => row['cid'] as int >= -1);
   }
 
   static const List<String> _schema = [
@@ -142,7 +130,7 @@ class RecDatabase extends GeneratedDatabase {
 File recDatabaseFile() => File(join(pathService.getVisibleDir().path, 'fork_recommend.sqlite'));
 
 /// Opens a database that came from elsewhere, or one that such a database is going to be attached to, and trusts nothing in it. With [isReadOnly]
-/// nothing can change it, not even a migration.
+/// nothing can change it, not even a migration. Call [readRecDatabaseHeader] before, SQLite already reads some of the file when it opens it.
 QueryExecutor openForeignRecDatabase(File file, {required bool isReadOnly, IsolateSetup? isolateSetup}) =>
     NativeDatabase.createInBackground(file, setup: isReadOnly ? _prepareReadOnly : _prepareForeign, isolateSetup: isolateSetup);
 
