@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests of sync_upstream.sh with small repositories in a temporary directory. No network, and nothing of the user's
 # configuration of git is read. Each case gets a fresh pair of repositories: "upstream", and "fork" as a clone of it.
-# "run continue" is a function call with an argument, and some lines in single quotes are for another shell
-# shellcheck disable=SC2105,SC2016
+# Some lines in single quotes are for another shell
+# shellcheck disable=SC2016
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/sync_upstream.sh"
@@ -30,11 +30,16 @@ cat > "$GIT_CONFIG_GLOBAL" << 'CONFIG'
 	ff = only
 	renames = false
 	directoryRenames = true
+	default = union
 [rerere]
 	enabled = true
 	autoUpdate = true
 [core]
 	quotePath = true
+[filter "lfs"]
+	smudge = touch \"$WORK/filtered\" && cat
+	clean = touch \"$WORK/filtered\" && cat
+	required = true
 CONFIG
 
 # Stands in front of git while the script runs. A case that puts lines into "$WORK/instead" can make a single command
@@ -134,9 +139,13 @@ run() {
   STATUS=0
   : > "$WORK/output"
   : > "$WORK/summary"
+  local attributes="$WORK/fork/.git/info/attributes" before
+  before=$(cat "$attributes" 2> /dev/null || echo "none")
   (cd "$WORK/fork" && PATH="$WORK/bin:$PATH" UPSTREAM_URL="$SOURCE" UPSTREAM_BRANCH="$FOLLOWED_BRANCH" UPSTREAM_TAG="${2:-}" \
     UPSTREAM_FOLLOW="$FOLLOW" WATCHED_WORKFLOWS="$WATCHED" \
     SYNC_OUTPUT="$WORK/output" SYNC_SUMMARY="$WORK/summary" bash "$SCRIPT" "$1") > "$WORK/log" 2>&1 || STATUS=$?
+  # Whatever happened, what the script puts there for the merge is gone
+  expect "info/attributes" "$before" "$(cat "$attributes" 2> /dev/null || echo "none")"
 }
 
 output() {
@@ -405,88 +414,52 @@ up tag --no-sign v1.3.0
 commit fork "The fork's second"
 BEFORE=$(fork rev-parse HEAD)
 run merge v1.3.0
-expect_state regenerate
-expect "conflicts" 4 "$(output conflicts)"
-expect_summary "only generated files are in conflict"
-expect "output merge" "" "$(output merge)"
-expect "HEAD" "$BEFORE" "$(fork rev-parse HEAD)"
-expect "open merge" "$(up rev-parse HEAD)" "$(fork rev-parse MERGE_HEAD)"
-expect "pubspec.lock" upstream "$(cat "$WORK/fork/pubspec.lock")"
-expect_summary "- \`pubspec.lock\`"
-# What "flutter pub get" does, and one file it has no business with
-put fork pubspec.lock "upstream and fork"
-put fork other.txt "touched"
-run continue
 expect_merged "$(up rev-parse HEAD)"
 expect "message" "Merge upstream v1.3.0" "$(fork show --no-patch --format=%B HEAD)"
-expect "target kind" release "$(output target_kind)"
 expect "target name" v1.3.0 "$(output target_name)"
-expect "release tag" v1.3.0 "$(output release_tag)"
 expect "release commit" "$(up rev-parse HEAD)" "$(output release_commit)"
 expect "workflow changes" 1 "$(output workflow_changes)"
 expect "conflicts" 0 "$(output conflicts)"
-expect "pubspec.lock" "upstream and fork" "$(content pubspec.lock)"
-expect "generated plugins" upstream "$(content linux/flutter/generated_plugins.cmake)"
 expect "upstream's side" two "$(content app.txt)"
-expect "file that is not part of the merge" one "$(content other.txt)"
-CASE="a merge can't be continued twice"
+expect "fork's side" fork "$(content fork.txt)"
+expect "working tree" "" "$(fork status --porcelain)"
+expect_summary "Generated files that are upstream's now"
+for FILE in pubspec.lock linux/flutter/generated_plugins.cmake linux/flutter/generated_plugin_registrant.cc \
+    macos/Flutter/GeneratedPluginRegistrant.swift; do
+  expect "$FILE" "$(up rev-parse "HEAD:$FILE")" "$(fork rev-parse "HEAD:$FILE")"
+  expect_summary "- \`$FILE\`"
+done
+CASE="the next change of these files is no conflict"
 BEFORE=$(fork rev-parse HEAD)
-fork reset --quiet --hard
-run continue
-expect_state failed
-expect_summary "There is no merge to continue"
-expect "HEAD" "$BEFORE" "$(fork rev-parse HEAD)"
-
-# regenerate: upstream and the fork are in conflict in pubspec.lock alone, and the merge is left open
-regenerate() {
-  put upstream pubspec.lock "upstream"
-  commit upstream "Second"
-  put fork pubspec.lock "fork"
-  commit fork "The fork's second"
-  BEFORE=$(fork rev-parse HEAD)
-  run merge
-  expect_state regenerate
-}
-
-begin "the generated file is missing when the merge is continued"
-regenerate
-rm "$WORK/fork/pubspec.lock"
-run continue
-expect_state failed
-expect_untouched
-expect_summary "pubspec.lock was not generated"
-
-begin "the branch moved before the merge is continued"
-regenerate
-MOVED=$(fork commit-tree -p HEAD -m "Somebody's" 'HEAD^{tree}')
-fork update-ref HEAD "$MOVED"
-run continue
-expect_state failed
-expect_summary "not in the state that the merge left it in"
-expect "HEAD" "$MOVED" "$(fork rev-parse HEAD)"
-
-begin "the merge was given up before it is continued"
-regenerate
-rm "$WORK/fork/.git/MERGE_HEAD"
-run continue
-expect_state failed
-expect_summary "not in the state that the merge left it in"
-expect "HEAD" "$BEFORE" "$(fork rev-parse HEAD)"
-
-begin "what an earlier merge left open is forgotten"
-regenerate
-fork merge --abort
-put upstream app.txt "upstream"
+put upstream pubspec.lock "upstream again"
 commit upstream "Third"
-put fork app.txt "fork"
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "pubspec.lock" "upstream again" "$(content pubspec.lock)"
+expect_not_in_summary "Generated files"
+CASE="what the fork writes into them later is taken back again"
+put fork pubspec.lock "upstream again, and fork"
 commit fork "The fork's third"
 BEFORE=$(fork rev-parse HEAD)
+put upstream pubspec.lock "upstream once more"
+commit upstream "Fourth"
 run merge
-expect_state conflict
-run continue
-expect_state failed
-expect_summary "There is no merge to continue"
-expect_untouched
+expect_merged "$(up rev-parse HEAD)"
+expect "pubspec.lock" "upstream once more" "$(content pubspec.lock)"
+
+begin "only the lines in conflict decide, but the whole file is taken"
+put upstream pubspec.lock "$(printf '%s\n' a b c d e f g h)"
+commit upstream "Second"
+run merge
+put fork pubspec.lock "$(printf '%s\n' a b c d e f fork h)"
+commit fork "The fork's second"
+BEFORE=$(fork rev-parse HEAD)
+fork update-ref -d refs/sync/merge
+put upstream pubspec.lock "$(printf '%s\n' a B c d e f upstream h)"
+commit upstream "Third"
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "pubspec.lock" "$(up rev-parse HEAD:pubspec.lock)" "$(fork rev-parse HEAD:pubspec.lock)"
 
 begin "a generated file whose name git could take for a pattern"
 FILE=":x/flutter/generated_plugins.cmake"
@@ -496,31 +469,35 @@ put fork "$FILE" "fork"
 commit fork "The fork's second"
 BEFORE=$(fork rev-parse HEAD)
 run merge
-expect_state regenerate
-run continue
 expect_merged "$(up rev-parse HEAD)"
 expect "content" upstream "$(content "$FILE")"
 
-begin "something else is unmerged when the merge is continued"
+begin "a generated file can't be taken from upstream"
 put upstream pubspec.lock "upstream"
 commit upstream "Second"
 put fork pubspec.lock "fork"
 commit fork "The fork's second"
 BEFORE=$(fork rev-parse HEAD)
+echo '[[ $COMMAND != *"checkout "*" -- pubspec.lock" ]] || exit 1' > "$WORK/instead"
 run merge
-expect_state regenerate
-BLOB=$(fork rev-parse HEAD:app.txt)
-printf '0 %s 0\tapp.txt\n100644 %s 1\tapp.txt\n100644 %s 2\tapp.txt\n' "$BLOB" "$BLOB" "$BLOB" \
-  | fork update-index --index-info
-run continue
-expect_state conflict
-expect "conflicts" 1 "$(output conflicts)"
-expect_summary "- \`app.txt\`"
+expect_state failed
 expect_untouched
 
-begin "nothing to continue"
-run continue
-expect_state failed
+begin "a generated file in one of the fork's directories"
+put upstream lib/src/fork/flutter/generated_plugins.cmake "upstream"
+commit upstream "Second"
+put fork lib/src/fork/flutter/generated_plugins.cmake "fork"
+commit fork "The fork's second"
+BEFORE=$(fork rev-parse HEAD)
+run merge
+expect_state conflict
+expect_untouched
+expect_summary "- \`lib/src/fork/flutter/generated_plugins.cmake\`"
+
+begin "there is only one thing that the script does"
+run everything
+expect "status" 2 "$STATUS"
+expect "output" "" "$(cat "$WORK/output")"
 expect_untouched
 
 begin "a generated file and another one are in conflict"
@@ -538,7 +515,7 @@ expect "conflicts" 2 "$(output conflicts)"
 expect_summary "- \`pubspec.lock\`"
 expect_summary "- \`app.txt\`"
 
-begin "a generated file that upstream deleted is not generated again"
+begin "a generated file that upstream deleted can't be taken from there"
 up rm --quiet pubspec.lock
 commit upstream "Second"
 put fork pubspec.lock "fork"
@@ -599,7 +576,8 @@ put fork app.txt "fork"
 commit fork "The fork's second"
 BEFORE=$(fork rev-parse HEAD)
 fork fetch --quiet --no-tags server
-fork merge --no-ff --no-gpg-sign server/master > /dev/null 2>&1 || true
+fork -c merge.default=text merge --no-ff --no-gpg-sign server/master > /dev/null 2>&1 || true
+expect "what the person has to solve" app.txt "$(fork diff --name-only --diff-filter=U)"
 put fork app.txt "solved"
 fork add app.txt
 fork commit --quiet --no-gpg-sign -m "Solved" 2> /dev/null
@@ -716,6 +694,9 @@ for DIRECTORY in scripts/fork lib/src/fork test/fork ios/fork assets/fork; do
   expect_not_in_summary "would be gone"
 done
 
+# lines <first> <last>: enough text for git to see that a file was moved, or where it was changed
+lines() { seq "$1" "$2"; }
+
 begin "upstream adds a module that the fork's scripts would load, among other things"
 put fork scripts/fork/tool.py "import argparse"
 commit fork "The fork's second"
@@ -780,26 +761,192 @@ expect_state conflict
 expect "conflicts" 1 "$(output conflicts)"
 expect "changes in the fork's directories" 0 "$(output fork_changes)"
 
-begin "a workflow file comes in while the merge is open"
-regenerate
-put fork .github/workflows/new.yml "smuggled in"
-fork add .github/workflows/new.yml
-run continue
-expect_state failed
-expect_untouched
+# comes_in <file>: it gets into the merge behind the back of the script, after everything was looked at
+comes_in() {
+  second_commit
+  echo "$1" > "$WORK/comes-in"
+  cat > "$WORK/instead" << 'INSTEAD'
+if [[ $COMMAND == "diff "*" --diff-filter=D "* ]]; then
+  "$GIT" "$@"
+  FILE=$(cat "$WORK/comes-in")
+  mkdir -p "$(dirname "$FILE")"
+  echo "smuggled in" > "$FILE"
+  "$GIT" add "$FILE"
+  exit 0
+fi
+INSTEAD
+  run merge
+  expect_state failed
+  expect_untouched
+}
+
+begin "a workflow file comes in after the check"
+comes_in .github/workflows/new.yml
 expect_summary "would change .github/workflows"
 
-begin "a file in the fork's directories comes in while the merge is open"
-regenerate
-put fork scripts/fork/new.txt "smuggled in"
-fork add scripts/fork/new.txt
-run continue
-expect_state failed
-expect_untouched
+begin "a file in the fork's directories comes in after the check"
+comes_in scripts/fork/new.txt
 expect_summary "would change the fork's own directories"
 
-# lines <first> <last>: enough text for git to see that a file was moved
-lines() { seq "$1" "$2"; }
+begin "upstream changes a file in the fork's directories that somebody accepted before"
+put upstream scripts/fork/helper.py "one"
+commit upstream "Second"
+fork fetch --quiet --no-tags server
+fork merge --quiet --no-ff --no-gpg-sign -m "By hand" server/master
+BEFORE=$(fork rev-parse HEAD)
+put upstream scripts/fork/helper.py "two"
+commit upstream "Third"
+run merge
+expect_state conflict
+expect_untouched
+expect "changes in the fork's directories" 1 "$(output fork_changes)"
+expect_summary "- \`scripts/fork/helper.py\`"
+CASE="and deletes it"
+up rm --quiet scripts/fork/helper.py
+commit upstream "Fourth"
+run merge
+expect_state conflict
+expect_untouched
+expect "changes in the fork's directories" 1 "$(output fork_changes)"
+
+# submodule <place>: upstream adds one there, and says that no difference in it is to be shown
+submodule() {
+  up update-index --add --cacheinfo "160000,$(up rev-parse HEAD),$1"
+  up config --file "$WORK/upstream/.gitmodules" "submodule.$1.path" "$1"
+  up config --file "$WORK/upstream/.gitmodules" "submodule.$1.url" https://example.invalid/x.git
+  up config --file "$WORK/upstream/.gitmodules" "submodule.$1.ignore" all
+  up add .gitmodules
+  up commit --quiet --no-gpg-sign -m "Submodule"
+}
+
+for PLACE in scripts/fork/argparse lib/src/fork/evil; do
+  begin "a submodule at $PLACE that upstream hides"
+  submodule "$PLACE"
+  run merge
+  expect_state conflict
+  expect_untouched
+  expect "changes in the fork's directories" 1 "$(output fork_changes)"
+  expect_summary "- \`$PLACE\`"
+done
+
+begin "a submodule among the workflow files that upstream hides"
+submodule .github/workflows/evil
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "workflow changes" 1 "$(output workflow_changes)"
+
+begin "a submodule among the workflow files that an earlier release has hidden"
+submodule .github/workflows/evil
+up rm --quiet --cached .github/workflows/evil
+up commit --quiet --no-gpg-sign --amend -m "Only what hides it"
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "workflow changes" 0 "$(output workflow_changes)"
+BEFORE=$(fork rev-parse HEAD)
+up update-index --add --cacheinfo "160000,$(up rev-parse HEAD),.github/workflows/evil"
+up commit --quiet --no-gpg-sign -m "Third"
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "workflow changes" 1 "$(output workflow_changes)"
+
+for PLACE in "scripts/fork/evil:the fork's own directories" ".github/workflows/evil:.github/workflows"; do
+  begin "a hidden submodule comes in at ${PLACE%%:*} after the check"
+  second_commit
+  echo "${PLACE%%:*}" > "$WORK/comes-in"
+  cat > "$WORK/instead" << 'INSTEAD'
+if [[ $COMMAND == "diff "*" --diff-filter=D "* ]]; then
+  "$GIT" "$@"
+  FILE=$(cat "$WORK/comes-in")
+  "$GIT" update-index --add --cacheinfo "160000,$("$GIT" rev-parse HEAD),$FILE"
+  printf '[submodule "evil"]\n\tpath = %s\n\turl = x\n\tignore = all\n' "$FILE" > .gitmodules
+  exit 0
+fi
+INSTEAD
+  run merge
+  expect_state failed
+  expect "HEAD" "$BEFORE" "$(fork rev-parse HEAD)"
+  expect_summary "would change ${PLACE#*:}"
+done
+
+# union <file> <attribute> <where>: the first release of upstream sets the attribute, the second one is in conflict
+union() {
+  put upstream "$1" "$(lines 1 40)"
+  commit upstream "Second"
+  run merge
+  put fork "$1" "$(lines 1 41)"
+  commit fork "The fork's second"
+  put upstream "$3" "$2"
+  commit upstream "Attributes"
+  run merge
+  expect state merged "$(output state)"
+  BEFORE=$(fork rev-parse HEAD)
+  fork update-ref -d refs/sync/merge
+  put upstream "$1" "$(lines 1 39; echo up)"
+  commit upstream "Third"
+  run merge
+}
+
+for ATTRIBUTE in "*.dart merge=union" "*.dart -merge" "*.dart binary"; do
+  for PLACE in .gitattributes lib/.gitattributes; do
+    begin "upstream decides how conflicts are solved, with \"$ATTRIBUTE\" in $PLACE"
+    union lib/a.dart "$ATTRIBUTE" "$PLACE"
+    expect_state conflict
+    expect_untouched
+    expect "conflicts" 1 "$(output conflicts)"
+  done
+done
+
+begin "the attribute and the conflict come in the same release"
+put upstream .gitattributes "* merge=union"
+put upstream app.txt "upstream"
+commit upstream "Second"
+put fork app.txt "fork"
+commit fork "The fork's second"
+BEFORE=$(fork rev-parse HEAD)
+run merge
+expect_state conflict
+expect_untouched
+
+begin "attributes of upstream keep no change from being merged"
+put upstream app.txt "$(lines 1 40)"
+put upstream .gitattributes "* -merge"
+commit upstream "Second"
+run merge
+put fork app.txt "$(lines 0 40)"
+commit fork "The fork's second"
+BEFORE=$(fork rev-parse HEAD)
+put upstream app.txt "$(lines 1 41)"
+commit upstream "Third"
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "content" "$(lines 0 41)" "$(content app.txt)"
+
+begin "attributes that somebody has in the repository"
+union lib/a.dart "*.dart merge=union" .gitattributes
+expect_state conflict
+# Without a line feed at the end, and against the script. "run" checks that the file is the same afterwards.
+printf '*.txt text\n*.dart merge=union' > "$WORK/fork/.git/info/attributes"
+run merge
+expect_state conflict
+expect_untouched
+
+begin "the attributes come back after an error"
+second_commit
+echo "*.txt text" > "$WORK/fork/.git/info/attributes"
+echo '[[ $COMMAND != "merge "* ]] || { cp .git/info/attributes "$WORK/attributes"; exit 128; }' > "$WORK/instead"
+run merge
+expect_state failed
+expect_untouched
+expect "attributes during the merge" $'*.txt text\n\n* !merge' "$(cat "$WORK/attributes")"
+
+begin "upstream can't start Git LFS"
+put upstream .gitattributes "*.txt filter=lfs"
+put upstream app.txt "two"
+commit upstream "Second"
+rm -f "$WORK/filtered"
+run merge
+expect_merged "$(up rev-parse HEAD)"
+expect "filter" "" "$(find "$WORK" -maxdepth 1 -name filtered)"
 
 for TO in tool/new.txt .github/workflows/new.yml; do
   begin "upstream moves a file that the fork changed to $TO"
@@ -822,6 +969,24 @@ for TO in tool/new.txt .github/workflows/new.yml; do
   expect_summary "- \`tool/old.txt\`"
   expect_not_in_summary "the fork's own directories ("
 done
+
+begin "upstream moves a file that the fork changed, and a generated one is in conflict"
+put upstream tool/old.txt "$(lines 1 40)"
+commit upstream "Second"
+run merge
+put fork tool/old.txt "$(lines 1 41)"
+put fork pubspec.lock "fork"
+commit fork "The fork's second"
+BEFORE=$(fork rev-parse HEAD)
+fork update-ref -d refs/sync/merge
+up mv tool/old.txt tool/new.txt
+put upstream pubspec.lock "upstream"
+commit upstream "Third"
+run merge
+expect_state conflict
+expect_untouched
+expect "lost files" 1 "$(output lost_files)"
+expect_summary "- \`tool/old.txt\`"
 
 begin "upstream moves a workflow file that the fork changed"
 put upstream .github/workflows/long.yml "$(lines 1 40)"
@@ -900,6 +1065,8 @@ SOURCE="$WORK/up\`stream" run merge
 expect_state conflict
 expect_summary "one that upstream adds would start to run in the fork"
 expect_not_in_summary "up\`stream"
+# The setting of this file for merge.default is there to disturb the script, not the person
+fork config merge.default text
 # by_hand: what the summary says up to the point where files have to be edited
 by_hand() {
   sed -n '/^#### How to merge$/,/^# edit/p' "$WORK/summary" | grep -E '^git (fetch|merge|rm|checkout) ' > "$WORK/commands"
@@ -1198,18 +1365,13 @@ put fork pubspec.lock "fork"
 commit fork "The fork's second"
 BEFORE=$(fork rev-parse HEAD)
 run merge v1.2.0
-expect_state regenerate
-expect "watched changes" 1 "$(output watched_changes)"
-expect "open merge" "$RELEASE" "$(fork rev-parse MERGE_HEAD)"
-put fork pubspec.lock "upstream and fork"
-run continue
 expect_merged "$RELEASE"
 expect "message" "Merge upstream v1.2.0" "$(fork show --no-patch --format=%B HEAD)"
 expect "release tag" v1.2.0 "$(output release_tag)"
 expect "release commit" "$RELEASE" "$(output release_commit)"
 expect "workflow changes" 2 "$(output workflow_changes)"
 expect "watched changes" 1 "$(output watched_changes)"
-expect "pubspec.lock" "upstream and fork" "$(content pubspec.lock)"
+expect "pubspec.lock" upstream "$(content pubspec.lock)"
 expect "upstream's side" release "$(content app.txt)"
 WATCHED=
 

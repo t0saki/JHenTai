@@ -95,8 +95,12 @@ done
 CASE="limits of the download"
 echo "- $CASE"
 # Nobody is there to cancel a download that hangs, or to start it again. --fail is the "f" of the first argument.
-for OPTION in -fsSL --connect-timeout --speed-limit --speed-time --max-time --retry --retry-all-errors; do
+for OPTION in -fsSL --retry-all-errors; do
   expect "times that curl gets $OPTION" 1 "$(grep -cxF -e "$OPTION" "$WORK/arguments" || true)"
+done
+# Seconds, bytes per second, and attempts. The file has 17 MB. Whoever changes these should know what they are for.
+for LIMIT in "--connect-timeout 30" "--speed-limit 20000" "--speed-time 60" "--max-time 600" "--retry 5" "--retry-delay 5"; do
+  expect "value of ${LIMIT% *}" "${LIMIT#* }" "$(grep -xF -A 1 -e "${LIMIT% *}" "$WORK/arguments" | tail -n +2 || true)"
 done
 
 CASE="shasum is preferred"
@@ -111,9 +115,18 @@ expect "status" 0 "$STATUS"
 
 CASE="a missing setting"
 echo "- $CASE"
-STATUS=0
-env -i PATH="$WORK/both" WORK="$WORK" COVER_MODEL="$WORK/assets/model.onnx" bash "$SCRIPT" > "$WORK/log" 2>&1 || STATUS=$?
-expect_failure
+for MISSING in COVER_MODEL COVER_MODEL_TAG COVER_MODEL_SHA256 GITHUB_SERVER_URL GITHUB_REPOSITORY; do
+  STATUS=0
+  rm -f "$WORK/arguments"
+  SETTINGS=()
+  for SETTING in COVER_MODEL="$WORK/assets/model.onnx" COVER_MODEL_TAG=models-1 COVER_MODEL_SHA256="$SHA256" \
+      GITHUB_SERVER_URL=https://github.example GITHUB_REPOSITORY=somebody/JHenTai; do
+    [ "${SETTING%%=*}" = "$MISSING" ] || SETTINGS+=("$SETTING")
+  done
+  env -i PATH="$WORK/both" WORK="$WORK" URL="$URL" ANSWER=right "${SETTINGS[@]}" bash "$SCRIPT" > "$WORK/log" 2>&1 || STATUS=$?
+  expect_failure
+  expect "downloads without $MISSING" "" "$(cat "$WORK/arguments" 2> /dev/null || true)"
+done
 
 if [ "$FAILED" -gt 0 ]; then
   echo "$FAILED of $CHECKS checks failed" >&2

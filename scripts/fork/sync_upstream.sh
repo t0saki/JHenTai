@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Merges upstream into the checked out branch, see .github/workflows/fork_sync.yml.
 #
-#   sync_upstream.sh merge      merge what upstream released, or say why that can't be done without a person
-#   sync_upstream.sh continue   after state=regenerate and "flutter pub get": commit the merge that was left open
+#   sync_upstream.sh merge   merge what upstream released, or say why that can't be done without a person
 #
 # Environment:
 #   UPSTREAM_URL       repository to merge from
@@ -16,11 +15,11 @@
 #   SYNC_OUTPUT        file that key=value lines are appended to
 #   SYNC_SUMMARY       file that a report in Markdown is appended to
 #
-# Every outcome that was thought of ends with status 0 and is told apart by "state": up-to-date, merged, regenerate or
-# conflict, which stands for everything that a person has to merge. state=failed comes with status 1.
+# Every outcome that was thought of ends with status 0 and is told apart by "state": up-to-date, merged or conflict, which
+# stands for everything that a person has to merge. state=failed comes with status 1.
 #
-# It needs no GitHub and runs nothing out of the merged code, see test_sync_upstream.sh. For "continue" that is only true
-# of a copy outside of the repository: the merge is in the working tree by then, and this file is a part of that.
+# It needs no GitHub, see test_sync_upstream.sh, and nothing but git works with the merged files: none of them is run, and
+# no other tool reads them. Run it from a copy outside of the repository, where the merge can't change it meanwhile.
 set -euo pipefail
 
 # Messages of git are compared below, and character ranges must not depend on the language
@@ -63,11 +62,14 @@ FORK_CHANGES=0
 LOST_FILES=0
 REPORTED=
 MERGING=
+ATTRIBUTES=
 
 # The result must not depend on the configuration of whoever runs this. Directory renames are off because a file that the
-# fork added would silently follow a directory that upstream renamed.
+# fork added would silently follow a directory that upstream renamed. Git LFS is off because a .gitattributes of upstream
+# could start it, on a machine where it is set up, and it would download from wherever upstream says.
 GIT_OPTIONS=(-c core.hooksPath=/dev/null -c commit.gpgSign=false -c rerere.enabled=false -c merge.renames=true
-  -c merge.directoryRenames=false -c merge.autoStash=false -c merge.verifySignatures=false)
+  -c merge.directoryRenames=false -c merge.autoStash=false -c merge.verifySignatures=false -c merge.default=text
+  -c filter.lfs.smudge= -c filter.lfs.clean= -c filter.lfs.process= -c filter.lfs.required=false)
 git() {
   command git "${GIT_OPTIONS[@]}" "$@"
 }
@@ -125,6 +127,28 @@ undo_merge() {
   fi
 }
 
+# A .gitattributes of upstream could say that there are no conflicts in some files (merge=union keeps the lines of both
+# sides), from the next release on without a word. This file goes before all those in the tree, and in it the last line
+# counts. It belongs to whoever has the repository, so it only has that line during the merge.
+override_attributes() {
+  ATTRIBUTES=$(git rev-parse --git-path info/attributes)
+  mkdir -p "$(dirname "$ATTRIBUTES")"
+  if [ -e "$ATTRIBUTES" ]; then
+    cp -p "$ATTRIBUTES" "$ATTRIBUTES.fork-sync"
+  fi
+  printf '\n* !merge\n' >> "$ATTRIBUTES"
+}
+
+restore_attributes() {
+  [ -n "$ATTRIBUTES" ] || return 0
+  if [ -e "$ATTRIBUTES.fork-sync" ]; then
+    mv -f "$ATTRIBUTES.fork-sync" "$ATTRIBUTES"
+  else
+    rm -f "$ATTRIBUTES"
+  fi
+  ATTRIBUTES=
+}
+
 fail() {
   undo_merge
   MERGE=
@@ -137,6 +161,7 @@ fail() {
 # A command that nobody expected to fail must not look like "nothing to do"
 on_exit() {
   local status=$?
+  restore_attributes
   if [ "$status" -ne 0 ] && [ -z "$REPORTED" ]; then
     trap - EXIT
     fail "A command failed unexpectedly, see the log."
@@ -238,7 +263,7 @@ find_workflow_changes() {
         WATCHED_CHANGES=$((WATCHED_CHANGES + 1))
       fi
     fi
-  done < <(git diff --name-only --no-renames -z "$BASE" "$TARGET" -- "$WORKFLOWS")
+  done < <(git diff --ignore-submodules=none --name-only --no-renames -z "$BASE" "$TARGET" -- "$WORKFLOWS")
 }
 
 # The token of a workflow may not push a commit that changes a workflow, and a workflow that upstream adds would start to
@@ -250,10 +275,12 @@ restore_workflows() {
   fi
 }
 
+# "git diff" gets --ignore-submodules=none everywhere: a .gitmodules of upstream could hide a submodule from it otherwise.
+
 # What the merge would do in the fork's own directories, except for conflicts, which are listed anyway
 find_fork_changes() {
   local file
-  git diff --cached --name-only --no-renames --diff-filter=u -z HEAD -- "${FORK_PATHSPECS[@]}" > "$STATE/fork-changes"
+  git diff --ignore-submodules=none --cached --name-only --no-renames --diff-filter=u -z HEAD -- "${FORK_PATHSPECS[@]}" > "$STATE/fork-changes"
   while IFS= read -r -d '' file; do
     FORK_CHANGES=$((FORK_CHANGES + 1))
   done < "$STATE/fork-changes"
@@ -264,10 +291,10 @@ find_fork_changes() {
 # among the workflow files, it is not even kept.
 find_lost_files() {
   local file
-  git diff --cached --name-only --no-renames --diff-filter=D -z HEAD > "$STATE/deleted"
+  git diff --ignore-submodules=none --cached --name-only --no-renames --diff-filter=D -z HEAD > "$STATE/deleted"
   while IFS= read -r -d '' file; do
     # An error counts as a change
-    if ! git --literal-pathspecs diff --quiet --no-ext-diff "$BASE" HEAD -- "$file"; then
+    if ! git --literal-pathspecs diff --ignore-submodules=none --quiet --no-ext-diff "$BASE" HEAD -- "$file"; then
       printf '%s\0' "$file" >> "$STATE/lost-files"
       LOST_FILES=$((LOST_FILES + 1))
     fi
@@ -287,8 +314,11 @@ unmerged_files() {
   done < <(git ls-files --unmerged --full-name -z)
 }
 
-# What "flutter pub get" writes. The lock files of CocoaPods and of the Swift packages are missing on purpose: they are
-# only written on a Mac.
+# What "flutter pub get" writes. A conflict there needs no person: upstream's version is taken, and what the fork needs
+# beyond that is added by the same command, which every build and every test runs anyway, in its own working tree. It isn't
+# run here to commit the result: upstream's files can make it write what they like to wherever they like.
+#
+# The lock files of CocoaPods and of the Swift packages are missing on purpose, nothing makes up for those.
 is_generated() {
   case "$1" in
     pubspec.lock) ;;
@@ -374,8 +404,8 @@ report_by_hand() {
 }
 
 commit_merge() {
-  git diff --cached --quiet HEAD -- "$WORKFLOWS" || fail "The merge would change $WORKFLOWS."
-  git diff --cached --quiet HEAD -- "${FORK_PATHSPECS[@]}" || fail "The merge would change the fork's own directories."
+  git diff --ignore-submodules=none --cached --quiet HEAD -- "$WORKFLOWS" || fail "The merge would change $WORKFLOWS."
+  git diff --ignore-submodules=none --cached --quiet HEAD -- "${FORK_PATHSPECS[@]}" || fail "The merge would change the fork's own directories."
   git commit --quiet --no-verify -m "Merge upstream $(target_text)"
   MERGE=$(git rev-parse --verify HEAD)
   if [ "$(git rev-list --parents -n 1 "$MERGE")" != "$MERGE $HEAD_BEFORE $TARGET" ]; then
@@ -387,12 +417,15 @@ commit_merge() {
   {
     echo "### Merged upstream $(target_text)"
     echo
-    echo "$(git rev-list --count --no-merges "$HEAD_BEFORE..$MERGE") new commit(s) of upstream, without conflicts."
+    echo "$(git rev-list --count --no-merges "$HEAD_BEFORE..$MERGE") new commit(s) of upstream, without conflicts that need a person."
     echo
-    if [ -s "$STATE/regenerate" ]; then
-      echo "Generated again instead of merged:"
+    if [ -s "$STATE/generated" ]; then
+      echo "#### Generated files that are upstream's now"
       echo
-      list_files < "$STATE/regenerate"
+      echo "The fork had changes in the same places. They are not in the branch any more, and don't have to be: every build and" \
+        "every test runs \`flutter pub get\`, which adds what the fork needs in its own working tree."
+      echo
+      list_files < "$STATE/generated"
     fi
   } >> "$SYNC_SUMMARY"
   report_workflow_changes
@@ -426,13 +459,15 @@ merge() {
   mkdir "$STATE"
   : > "$STATE/workflow-changes"
   : > "$STATE/conflicts"
-  : > "$STATE/regenerate"
+  : > "$STATE/generated"
   : > "$STATE/lost-files"
   find_workflow_changes
 
   MERGING=1
   local status=0
+  override_attributes
   git merge --no-ff --no-commit --no-edit "$TARGET" > "$STATE/log" 2>&1 || status=$?
+  restore_attributes
   # Without the characters that the runner takes for commands: there are file names in it
   tr -c 'A-Za-z0-9._/@+ ()\n-' '?' < "$STATE/log"
   # A merge that could not even begin ends with an error as well, but isn't a conflict
@@ -447,68 +482,22 @@ merge() {
     printf '%s\0' "$file" >> "$STATE/conflicts"
     is_generated "$file" || others=$((others + 1))
   done < <(unmerged_files)
+  # In the fork's own directories there is nothing to take from upstream, whatever its name is
+  if [ -n "$(git ls-files --unmerged -- "${FORK_PATHSPECS[@]}")" ]; then
+    others=$((others + 1))
+  fi
   find_fork_changes
   find_lost_files
 
   if [ $((others + FORK_CHANGES + LOST_FILES)) -gt 0 ]; then
     undo_merge
     report_by_hand
-  elif [ "$CONFLICTS" -gt 0 ]; then
+  else
     while IFS= read -r -d '' file; do
-      git --literal-pathspecs checkout --quiet --theirs -- "$file"
+      git --literal-pathspecs checkout --quiet "$TARGET" -- "$file"
     done < "$STATE/conflicts"
-    cp "$STATE/conflicts" "$STATE/regenerate"
-    # For "continue", which is another process
-    printf '%s\n' "$HEAD_BEFORE" "$TARGET" "$TARGET_KIND" "$TARGET_NAME" "$RELEASE_TAG" "$RELEASE_COMMIT" \
-      "$WORKFLOW_CHANGES" "$WATCHED_CHANGES" > "$STATE/open"
-    {
-      echo "### Upstream $(target_text): only generated files are in conflict"
-      echo
-      echo "They are upstream's for now and have to be generated again before the merge is complete:"
-      echo
-      list_files < "$STATE/regenerate"
-    } >> "$SYNC_SUMMARY"
-    report regenerate
-  else
-    commit_merge
-  fi
-}
-
-continue_merge() {
-  [ -f "$STATE/open" ] || fail "There is no merge to continue."
-  {
-    read -r HEAD_BEFORE
-    read -r TARGET
-    read -r TARGET_KIND
-    read -r TARGET_NAME
-    read -r RELEASE_TAG
-    read -r RELEASE_COMMIT
-    read -r WORKFLOW_CHANGES
-    read -r WATCHED_CHANGES
-  } < "$STATE/open"
-  rm "$STATE/open"
-  if [ "$(git rev-parse --verify HEAD)" != "$HEAD_BEFORE" ] \
-      || [ "$(git rev-parse --verify --quiet MERGE_HEAD)" != "$TARGET" ]; then
-    fail "The repository is not in the state that the merge left it in."
-  fi
-  MERGING=1
-
-  # Only these: the tool may have touched more, which is not part of the merge
-  local file
-  while IFS= read -r -d '' file; do
-    [ -f "$file" ] || fail "$(printable "$file") was not generated."
-    git --literal-pathspecs add -- "$file"
-  done < "$STATE/regenerate"
-
-  : > "$STATE/conflicts"
-  while IFS= read -r -d '' file; do
-    CONFLICTS=$((CONFLICTS + 1))
-    printf '%s\0' "$file" >> "$STATE/conflicts"
-  done < <(unmerged_files)
-  if [ "$CONFLICTS" -gt 0 ]; then
-    undo_merge
-    report_by_hand
-  else
+    mv "$STATE/conflicts" "$STATE/generated"
+    CONFLICTS=0
     commit_merge
   fi
 }
@@ -518,10 +507,9 @@ STATE=$(git rev-parse --absolute-git-dir)/fork-sync
 
 case "${1:-}" in
   merge) merge ;;
-  continue) continue_merge ;;
   *)
     REPORTED=1
-    echo "Usage: $(basename "$0") merge|continue" >&2
+    echo "Usage: $(basename "$0") merge" >&2
     exit 2
     ;;
 esac

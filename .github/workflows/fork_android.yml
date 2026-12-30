@@ -12,6 +12,13 @@ name: Fork build
 #     data for them. "altsource" does a checkout, but only to have a repository to push from.
 # This protects the key and the repository. It doesn't make the app any safer: what is signed is what "android" built.
 #
+# Code of the checkout could also add artifacts to the run or replace some. So "release" takes them by name, and compares
+# the APK with the checksum that "sign" handed on. The IPA has no such guard: it is made where that code runs.
+#
+# Steps that can hang have a time limit of their own. It is low enough for the step to fail before the limit of the job,
+# as long as the others take about as long as they usually do: a job that runs out of time is cancelled, which looks as if
+# somebody had done that.
+#
 # The file keeps its name although it builds for iOS as well: the run number counts per workflow file and goes into
 # the version code, a new file would start at 1 again and Android would refuse the next APK as a downgrade.
 on:
@@ -91,6 +98,7 @@ jobs:
           echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -115,11 +123,11 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Test scripts
+        timeout-minutes: 10
         run: scripts/fork/test_all.sh
 
       # Upstream uses channel master, which clones the whole Flutter repo and checks out the tag.
       # 3.44.8 is a stable release, so the prebuilt archive is enough.
-      # With a limit of its own, like everything that downloads: nobody is there to cancel a download that hangs.
       - name: Setup Flutter
         timeout-minutes: 10
         uses: subosito/flutter-action@v2
@@ -129,12 +137,15 @@ jobs:
           cache: true
 
       - name: Fetch cover model
+        timeout-minutes: 15
         run: scripts/fork/fetch_cover_model.sh
 
       - name: Flutter Pub Get
+        timeout-minutes: 17
         run: scripts/fork/retry.sh 3 300 flutter pub get
 
       - name: Test
+        timeout-minutes: 15
         run: flutter test
 
   # Not signed with the fork's key: Gradle runs code of the app and of every plugin, and none of that may get near it.
@@ -146,6 +157,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -167,9 +179,11 @@ jobs:
           cache: true
 
       - name: Fetch cover model
+        timeout-minutes: 15
         run: scripts/fork/fetch_cover_model.sh
 
       - name: Flutter Pub Get
+        timeout-minutes: 17
         run: scripts/fork/retry.sh 3 300 flutter pub get
 
       # Gradle doesn't package a release without a key: "SigningConfig release is missing required property storeFile".
@@ -191,6 +205,7 @@ jobs:
       # --split-per-abi must stay: it adds 2000 to the arm64 versionCode, dropping it would look like a downgrade
       - name: Build
         id: build
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           flutter build apk -t lib/src/main.dart --release \
@@ -230,8 +245,9 @@ jobs:
           python3 -I scripts/fork/check_dart_code.py "$RUNNER_TEMP/libapp.so"
           ls -l "$APK"
 
-      # Not named fork-*: whatever is named like that gets attached to the release
+      # Not named fork-*, which is what the files of the release are called: nobody is to take this APK for the signed one
       - name: Upload Artifact
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: unsigned-android-arm64
@@ -245,10 +261,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
+    outputs:
+      apk_sha256: ${{ steps.verify.outputs.sha256 }}
     env:
       APK: JHenTai-fork-${{ needs.test.outputs.version }}-${{ github.run_number }}-arm64-v8a.apk
     steps:
       - name: Download Artifact
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
           name: unsigned-android-arm64
@@ -295,6 +314,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/upload-keystore.jks"
 
       - name: Verify signature
+        id: verify
         run: |
           set -euo pipefail
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/signature.txt"
@@ -306,8 +326,11 @@ jobs:
           fi
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
           ls -l "$APK"
+          SHA256=$(sha256sum "$APK" | cut -d ' ' -f 1)
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Upload Artifact
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: fork-android-arm64
@@ -324,6 +347,7 @@ jobs:
       VERSION: ${{ needs.test.outputs.version }}
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -346,9 +370,11 @@ jobs:
           cache: true
 
       - name: Fetch cover model
+        timeout-minutes: 15
         run: scripts/fork/fetch_cover_model.sh
 
       - name: Flutter Pub Get
+        timeout-minutes: 17
         run: scripts/fork/retry.sh 3 300 flutter pub get
 
       # The other script tests only run on Linux. This one is about processes and signals, where macOS differs, and every
@@ -359,16 +385,19 @@ jobs:
 
       # The pods of ONNX Runtime can't be downloaded any more, see ios/fork/README.md
       - name: Fetch ONNX Runtime
+        timeout-minutes: 20
         run: ios/fork/fetch_onnxruntime.sh
 
       # The steps and their order follow build_publish.yml. Podfile.lock isn't kept current upstream, hence "pod update".
       - name: Resolve Swift packages
+        timeout-minutes: 32
         run: >-
           scripts/fork/retry.sh 3 600
           xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release
 
       - name: Build
         id: build
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           scripts/fork/retry.sh 3 600 flutter precache --ios
@@ -443,6 +472,7 @@ jobs:
           ls -l "$IPA"
 
       - name: Upload Artifact
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: fork-ios
@@ -455,8 +485,9 @@ jobs:
           python3 -I scripts/fork/altsource.py describe build/Payload/*.app > "$RUNNER_TEMP/ios-app.json"
           cat "$RUNNER_TEMP/ios-app.json"
 
-      # Not named fork-*: whatever is named like that gets attached to the release
+      # Not named fork-*, which is what the files of the release are called
       - name: Upload app description
+        timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
           name: ios-app-description
@@ -474,43 +505,69 @@ jobs:
       && (needs.sign.result == 'success' || !inputs.android)
       && (needs.ios.result == 'success' || !inputs.ios) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Download Artifacts
+      - name: Download APK
+        if: inputs.android
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
-          pattern: fork-*
-          merge-multiple: true
-          path: artifacts
+          name: fork-android-arm64
+          path: artifacts/android
+
+      - name: Download IPA
+        if: inputs.ios
+        timeout-minutes: 3
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-ios
+          path: artifacts/ios
 
       - name: Release
+        timeout-minutes: 8
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.test.outputs.version }}
           TAG: fork-${{ needs.test.outputs.version }}-${{ github.run_number }}
           WITH_ANDROID: ${{ inputs.android }}
           WITH_IOS: ${{ inputs.ios }}
+          APK_SHA256: ${{ needs.sign.outputs.apk_sha256 }}
           UPSTREAM_TAG: ${{ needs.test.outputs.upstream_tag }}
         run: |
           set -euo pipefail
-          ls -l artifacts
-          if [ "$WITH_ANDROID" = true ] && ! ls artifacts/*.apk > /dev/null 2>&1; then
-            echo "::error::the APK is missing"
-            exit 1
+          # Exactly the files that belong to this build, whatever else there may be
+          FILES=()
+          if [ "$WITH_ANDROID" = true ]; then
+            APK="artifacts/android/JHenTai-fork-${VERSION}-${GITHUB_RUN_NUMBER}-arm64-v8a.apk"
+            if [ ! -f "$APK" ]; then
+              echo "::error::the APK is missing"
+              exit 1
+            fi
+            if ! echo "${APK_SHA256}  ${APK}" | sha256sum -c -; then
+              echo "::error::the APK is not the one that the job \"sign\" made. Nothing was released"
+              exit 1
+            fi
+            FILES+=("$APK")
           fi
-          if [ "$WITH_IOS" = true ] && ! ls artifacts/*.ipa > /dev/null 2>&1; then
-            echo "::error::the IPA is missing"
-            exit 1
+          if [ "$WITH_IOS" = true ]; then
+            IPA="artifacts/ios/JHenTai-fork-${VERSION}-${GITHUB_RUN_NUMBER}-unsigned.ipa"
+            if [ ! -f "$IPA" ]; then
+              echo "::error::the IPA is missing"
+              exit 1
+            fi
+            FILES+=("$IPA")
           fi
+          ls -l "${FILES[@]}"
           {
             echo "Fork build of ${GITHUB_SHA}"
             echo
-            if ls artifacts/*.apk > /dev/null 2>&1; then
+            if [ "$WITH_ANDROID" = true ]; then
               echo "- \`.apk\`: Android, arm64, signed with the fork's key"
             fi
-            if ls artifacts/*.ipa > /dev/null 2>&1; then
+            if [ "$WITH_IOS" = true ]; then
               echo "- \`.ipa\`: iOS ${EXPECTED_IOS_MINIMUM} and later, unsigned: it has to be signed when it is installed (AltStore, SideStore, Sideloadly or a developer account)"
             fi
           } > notes.md
@@ -551,7 +608,7 @@ jobs:
             LATEST=false
             echo "::warning::there is a newer release already (run ${NEWEST}), so this one is not marked as the latest"
           fi
-          gh release create "$TAG" artifacts/* --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md --latest="$LATEST"
+          gh release create "$TAG" "${FILES[@]}" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md --latest="$LATEST"
 
   # The source that AltStore and SideStore look for updates in. It is a file on a branch of its own, whose URL must never
   # change: it is what AltStore knows a source by, and a user would have to add it again.
@@ -572,17 +629,20 @@ jobs:
       TAG: fork-${{ needs.test.outputs.version }}-${{ github.run_number }}
     steps:
       - name: Checkout
+        timeout-minutes: 2
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       - name: Download app description
+        timeout-minutes: 2
         uses: actions/download-artifact@v4
         with:
           name: ios-app-description
           path: ${{ runner.temp }}/ios-app
 
       - name: Read release
+        timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -610,6 +670,7 @@ jobs:
           cat "$RUNNER_TEMP/AltSource.json"
 
       - name: Upload source
+        timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
           name: altstore-source
@@ -633,7 +694,7 @@ jobs:
     # always() for the same reason as above
     if: ${{ always() && !cancelled() && needs.altsource_build.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     env:
@@ -643,9 +704,11 @@ jobs:
     steps:
       # Leaves the token behind for the push. Nothing of what is checked out is run.
       - name: Checkout
+        timeout-minutes: 2
         uses: actions/checkout@v4
 
       - name: Download source
+        timeout-minutes: 2
         uses: actions/download-artifact@v4
         with:
           name: altstore-source
@@ -675,6 +738,7 @@ jobs:
 
       # Before the source is published: AltStore offers the update at once. One byte is enough to know.
       - name: Check download
+        timeout-minutes: 7
         run: |
           set -euo pipefail
           URL=$(jq -r '.apps[0].versions[0].downloadURL' "$RUNNER_TEMP/source/AltSource.json")
@@ -683,6 +747,7 @@ jobs:
 
       # Made without a working tree, so there can't be anything else on the branch
       - name: Publish source
+        timeout-minutes: 3
         run: |
           set -euo pipefail
           export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'

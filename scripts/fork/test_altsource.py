@@ -102,17 +102,30 @@ class AltSourceTests(unittest.TestCase):
     def test_long_text_is_cut(self):
         self.release["body"] = "a" * 10000
         self.assertEqual(self.build()["apps"][0]["versions"][0]["localizedDescription"], "a" * 4000 + "…")
+        self.release["body"] = "a" * 4000
+        self.assertEqual(self.build()["apps"][0]["versions"][0]["localizedDescription"], "a" * 4000)
+        self.release["body"] = "a" * 3998 + "  b"
+        self.assertEqual(self.build()["apps"][0]["versions"][0]["localizedDescription"], "a" * 3998 + "…")
+
+    def test_property_list_as_text(self):
+        with open(self.app / "Info.plist", "wb") as file:
+            plistlib.dump(plist(), file, fmt=plistlib.FMT_XML)
+        self.assertEqual(self.build()["apps"][0]["versions"][0]["version"], "8.0.19")
 
     def test_permissions_of_extensions(self):
         self.write_plist(self.app / "PlugIns/Share.appex", {
-            "NSFaceIDUsageDescription": "The extension's text", "NSCameraUsageDescription": "Scan"})
+            "NSFaceIDUsageDescription": "The extension's text", "NSCameraUsageDescription": "Scan",
+            "NSSiriUsageDescription": "Talk"})
         self.write_plist(self.app / "Extensions/Widget.appex", {"NSLocationWhenInUseUsageDescription": "Nearby"})
-        self.assertEqual(self.build()["apps"][0]["appPermissions"]["privacy"], {
+        privacy = self.build()["apps"][0]["appPermissions"]["privacy"]
+        self.assertEqual(privacy, {
             "NSCameraUsageDescription": "Scan",
             "NSFaceIDUsageDescription": "Auth identity",
             "NSLocationWhenInUseUsageDescription": "Nearby",
             "NSPhotoLibraryUsageDescription": "Pick up image to search",
+            "NSSiriUsageDescription": "Talk",
         })
+        self.assertEqual(list(privacy), sorted(privacy))
 
     def test_permissions_of_two_extensions_in_one_directory(self):
         self.write_plist(self.app / "PlugIns/A.appex", {"NSCameraUsageDescription": "Scan"})
@@ -205,8 +218,10 @@ class AltSourceTests(unittest.TestCase):
                 self.refuses("IPA file")
 
     def test_refuses_bad_minimum_ios(self):
-        self.write_plist(self.app, plist(MinimumOSVersion="latest"))
-        self.refuses("minOSVersion")
+        for value in ("latest", "15.1 or later", "15.1x", "x15.1", "15.", "15.1.2.3", "15.1\n"):
+            with self.subTest(value=value):
+                self.write_plist(self.app, plist(MinimumOSVersion=value))
+                self.refuses("minOSVersion")
 
     def test_refuses_bad_repository(self):
         with self.assertRaisesRegex(Refused, "not the name of a repository"):
@@ -215,10 +230,21 @@ class AltSourceTests(unittest.TestCase):
     def test_validate(self):
         good = self.build()
         app = good["apps"][0]
+        version = app["versions"][0]
         validate(good)
+        # Two versions are different ones if either number differs
+        for other in ({"version": "8.0.18"}, {"buildVersion": "100011"}):
+            validate({**good, "apps": [{**app, "versions": [version, {**version, **other}]}]})
+        validate({**good, "apps": [app, {**app, "bundleIdentifier": "example.other"}]})
         # What is wrong, and the source with it
         cases = {
             "no app": {**good, "apps": []},
+            "the source has no app": {**good, "apps": {"0": app}},
+            "tintColor of the app": {**good, "apps": [app, {**app, "tintColor": None}]},
+            "downloadURL of the version is not an https URL": {**good, "apps": [
+                {**app, "versions": [{**version, "downloadURL": version["downloadURL"].replace("https:", "http:")}]}]},
+            "appPermissions has no privacy": {**good, "apps": [
+                {**app, "appPermissions": {"entitlements": [], "privacy": ["NSCameraUsageDescription"]}}]},
             "has an identifier": {**good, "identifier": "x"},
             "name of the source": {**good, "name": ""},
             "marketplaceID": {**good, "apps": [{**app, "marketplaceID": "1"}]},
@@ -249,6 +275,14 @@ class AltSourceTests(unittest.TestCase):
                     feed["apps"][0][key] = value
                     with self.assertRaisesRegex(Refused, f"{key} of the app is missing or empty"):
                         validate(feed)
+
+    def test_validate_colours(self):
+        good = self.build()
+        validate({**good, "tintColor": "#00aaFF"})
+        for value in (None, "", "E6E623", "#E6E", "#E6E62", "#E6E6233", "#E6E62300", "#G6E623", "#E6E623\n", 0xE6E623):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(Refused, "tintColor of the source is not a colour"):
+                    validate({**good, "tintColor": value})
 
     def test_validate_urls(self):
         good = self.build()

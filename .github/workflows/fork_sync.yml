@@ -3,10 +3,11 @@ name: Fork sync
 # Once a day: looks whether upstream has released. If so, it merges that release if that works without conflicts, and
 # starts a build. What upstream has not released yet is left alone, see UPSTREAM_FOLLOW.
 #
-# Of the jobs in this file, "test" is the only one that runs what upstream wrote, and its token can only read. So can the
-# one of "merge", which has upstream's files in its working tree, but runs the fork's scripts from a copy. "push" and
-# "release" can write, and run nothing but what is in this file: a merge never changes it, see
-# scripts/fork/sync_upstream.sh, whereas a script of the branch may already be upstream's.
+# Of the jobs in this file, "test" is the only one that runs what upstream wrote, and its token can only read. "merge" has
+# upstream's files in its working tree, but only git works with them there: nothing builds, generates or reads anything out
+# of them, and the script that calls git is the fork's, from a copy. Its token can only read as well. "push" and "release"
+# can write, and run nothing but what is in this file: a merge never changes it, see scripts/fork/sync_upstream.sh,
+# whereas a script of the branch may already be upstream's.
 #
 # That is all this file can promise. The build that "release" starts compiles upstream's code and runs its build scripts,
 # without anybody having looked at them, and the app that comes out of it is signed and released. What is kept away from
@@ -52,18 +53,17 @@ env:
 jobs:
   merge:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 35
     outputs:
-      # A merge that had to be continued has the final say
-      state: ${{ steps.continue.outputs.state || steps.merge.outputs.state }}
-      head: ${{ steps.continue.outputs.head || steps.merge.outputs.head }}
-      target: ${{ steps.continue.outputs.target || steps.merge.outputs.target }}
-      kind: ${{ steps.continue.outputs.target_kind || steps.merge.outputs.target_kind }}
-      name: ${{ steps.continue.outputs.target_name || steps.merge.outputs.target_name }}
-      merge: ${{ steps.continue.outputs.merge || steps.merge.outputs.merge }}
-      release_commit: ${{ steps.continue.outputs.release_commit || steps.merge.outputs.release_commit }}
-      upstream_tag: ${{ steps.continue.outputs.release_tag || steps.merge.outputs.release_tag }}
-      watched_changes: ${{ steps.continue.outputs.watched_changes || steps.merge.outputs.watched_changes }}
+      state: ${{ steps.merge.outputs.state }}
+      head: ${{ steps.merge.outputs.head }}
+      target: ${{ steps.merge.outputs.target }}
+      kind: ${{ steps.merge.outputs.target_kind }}
+      name: ${{ steps.merge.outputs.target_name }}
+      merge: ${{ steps.merge.outputs.merge }}
+      release_commit: ${{ steps.merge.outputs.release_commit }}
+      upstream_tag: ${{ steps.merge.outputs.release_tag }}
+      watched_changes: ${{ steps.merge.outputs.watched_changes }}
       bundle_sha256: ${{ steps.bundle.outputs.sha256 }}
     steps:
       # A push to "master" or of a tag "v..." is what upstream's own publishing workflow waits for
@@ -86,16 +86,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # From "Merge" on, upstream's files can be in the working tree, and "flutter pub get" writes to places that upstream
-      # may have turned into links to other files. So nothing that is run after that comes from there, only from this
-      # copy, and that is write-protected. The workflow files are in it because build_env.sh reads one of them.
+      # The merge changes the working tree while the script runs that makes it. So the script comes from this copy.
       - name: Copy the fork's scripts
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/fork/scripts" "$RUNNER_TEMP/fork/.github"
-          cp -R scripts/fork "$RUNNER_TEMP/fork/scripts/"
-          cp -R .github/workflows "$RUNNER_TEMP/fork/.github/"
-          find "$RUNNER_TEMP/fork" -type f -exec chmod a-w {} +
+          cp -R scripts/fork "$RUNNER_TEMP/fork-scripts"
 
       # The name goes on as a file, the script decides whether it accepts it
       - name: Find upstream's latest release
@@ -142,46 +137,14 @@ jobs:
           UPSTREAM_URL="${GITHUB_SERVER_URL}/${UPSTREAM_REPOSITORY}.git" \
             UPSTREAM_TAG="$(cat "$RUNNER_TEMP/upstream-tag")" \
             SYNC_OUTPUT="$GITHUB_OUTPUT" SYNC_SUMMARY="$GITHUB_STEP_SUMMARY" \
-            "$RUNNER_TEMP/fork/scripts/fork/sync_upstream.sh" merge
-
-      - name: Read versions
-        if: steps.merge.outputs.state == 'regenerate'
-        run: |
-          "$RUNNER_TEMP/fork/scripts/fork/build_env.sh" FLUTTER_VERSION >> "$GITHUB_ENV"
-
-      # Without the cache, here and in "test": fork_android.yml uses the same one, and what upstream's code leaves in it
-      # would still be there after a merge that was never pushed
-      - name: Setup Flutter
-        if: steps.merge.outputs.state == 'regenerate'
-        timeout-minutes: 10
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: false
-
-      - name: Flutter Pub Get
-        if: steps.merge.outputs.state == 'regenerate'
-        timeout-minutes: 17
-        run: |
-          "$RUNNER_TEMP/fork/scripts/fork/retry.sh" 3 300 flutter pub get
-
-      - name: Continue merge
-        id: continue
-        if: steps.merge.outputs.state == 'regenerate'
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          UPSTREAM_URL="${GITHUB_SERVER_URL}/${UPSTREAM_REPOSITORY}.git" \
-            SYNC_OUTPUT="$GITHUB_OUTPUT" SYNC_SUMMARY="$GITHUB_STEP_SUMMARY" \
-            "$RUNNER_TEMP/fork/scripts/fork/sync_upstream.sh" continue
+            "$RUNNER_TEMP/fork-scripts/sync_upstream.sh" merge
 
       # The other jobs get the commit itself. Were they to merge again, they could end up with something else.
       - name: Bundle merge
         id: bundle
-        if: (steps.continue.outputs.state || steps.merge.outputs.state) == 'merged'
+        if: steps.merge.outputs.state == 'merged'
         env:
-          HEAD_BEFORE: ${{ steps.continue.outputs.head || steps.merge.outputs.head }}
+          HEAD_BEFORE: ${{ steps.merge.outputs.head }}
         run: |
           set -euo pipefail
           git bundle create "$RUNNER_TEMP/merge.bundle" refs/sync/merge "^$HEAD_BEFORE"
@@ -200,7 +163,7 @@ jobs:
       # The last word: with any other state the jobs below are skipped, and the run would look as if all were well
       - name: Stop if upstream is not merged
         env:
-          STATE: ${{ steps.continue.outputs.state || steps.merge.outputs.state }}
+          STATE: ${{ steps.merge.outputs.state }}
         run: |
           case "$STATE" in
             up-to-date | merged) ;;
@@ -214,7 +177,7 @@ jobs:
                 echo "### The merge came to no end"
                 echo
                 echo "Its last state is \"${STATE}\". Nothing was pushed, \`${BRANCH}\` is as it was. This should not happen: look at" \
-                  "the log of the steps \"Merge\" and \"Continue merge\"."
+                  "the log of the step \"Merge\"."
               } >> "$GITHUB_STEP_SUMMARY"
               exit 1
               ;;
@@ -260,6 +223,8 @@ jobs:
       - name: Read versions
         run: scripts/fork/build_env.sh FLUTTER_VERSION COVER_MODEL COVER_MODEL_TAG COVER_MODEL_SHA256 >> "$GITHUB_ENV"
 
+      # Without the cache: fork_android.yml uses the same one, and what upstream's code leaves in it would still be there
+      # after a merge that was never pushed
       - name: Setup Flutter
         timeout-minutes: 10
         uses: subosito/flutter-action@v2
@@ -272,6 +237,7 @@ jobs:
         timeout-minutes: 15
         run: scripts/fork/fetch_cover_model.sh
 
+      # It may change pubspec.lock: after a conflict in there, the file of the merge is upstream's
       - name: Flutter Pub Get
         timeout-minutes: 17
         run: scripts/fork/retry.sh 3 300 flutter pub get
@@ -348,7 +314,7 @@ jobs:
           [ "$FETCHED" = "$MERGE" ] || stop "The bundle has another commit than the merge."
           PARENTS=$(git rev-list --parents -n 1 "$MERGE")
           [ "$PARENTS" = "$MERGE $HEAD_BEFORE $TARGET" ] || stop "The merge has other parents than it should have."
-          git diff --quiet --no-ext-diff "$HEAD_BEFORE" "$MERGE" -- .github/workflows \
+          git diff --ignore-submodules=none --quiet --no-ext-diff "$HEAD_BEFORE" "$MERGE" -- .github/workflows \
             || stop "The merge changes workflow files, which this token may not push."
 
           # Not forced: if the branch moves at this very moment, the server refuses

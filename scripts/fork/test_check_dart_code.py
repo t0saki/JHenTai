@@ -18,6 +18,13 @@ class CheckDartCodeTests(unittest.TestCase):
     def test_define(self):
         self.assertTrue(contains_define(URL + b"\xa0somebody/JHenTai\x86CNY", "somebody/JHenTai"))
 
+    def test_the_length_in_front_can_look_like_a_letter(self):
+        for length in (b"a", b"Z", b"0", b"_"):
+            self.assertTrue(contains_define(length + b"somebody/JHenTai\x86CNY", "somebody/JHenTai"))
+
+    def test_upper_and_lower_case(self):
+        self.assertFalse(contains_define(b"\xa0Somebody/jhentai\x86CNY", "somebody/JHenTai"))
+
     def test_only_in_a_url(self):
         self.assertFalse(contains_define(URL, "somebody/JHenTai"))
 

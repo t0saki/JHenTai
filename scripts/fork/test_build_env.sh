@@ -96,8 +96,11 @@ case_is "values that are not plain" << 'ENV'
   TWO_WORDS: a b
   BLOCK: |
   COMMAND: $(id)
+  COLON: a:b
+  # Without a space in front of it, this is no comment
+  HASH: a#b
 ENV
-for NAME in DOUBLE_QUOTES EXPRESSION TWO_WORDS BLOCK COMMAND; do
+for NAME in DOUBLE_QUOTES EXPRESSION TWO_WORDS BLOCK COMMAND COLON HASH; do
   expect_refused "$NAME"
 done
 
