@@ -1,6 +1,16 @@
 name: Fork build
 
-# Manual only. The fork's default branch must contain this file for the "Run workflow" button to appear.
+# Started by hand or by fork_sync.yml. The fork's default branch must contain this file for the "Run workflow" button to appear.
+#
+# fork_sync.yml merges upstream's releases without a person, so any file of the checkout may be upstream's: the app, its
+# Gradle and Xcode projects, and even the scripts in scripts/fork. The workflow files are the exception, a merge never
+# changes them. Hence two kinds of jobs:
+#   - "test", "android", "ios" and "altsource_build" run code of the checkout. Their token can only read, it is not left
+#     behind in the checkout, and they get no secret. Only they use caches.
+#   - "sign" has the signing key and a token without any right. "release" and "altsource" have a token that can write.
+#     These three run nothing but what is in this file and the tools of the runner. What they get from the other jobs is
+#     data for them. "altsource" does a checkout, but only to have a repository to push from.
+# This protects the key and the repository. It doesn't make the app any safer: what is signed is what "android" built.
 #
 # The file keeps its name although it builds for iOS as well: the run number counts per workflow file and goes into
 # the version code, a new file would start at 1 again and Android would refuse the next APK as a downgrade.
@@ -31,6 +41,10 @@ on:
         description: Also create a GitHub Release
         type: boolean
         default: true
+      upstream_tag:
+        description: Upstream's release that this build follows, for the release notes (may be empty)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -39,10 +53,14 @@ concurrency:
   group: fork-build-${{ github.ref_name }}
   cancel-in-progress: true
 
+# fork_sync.yml reads some of these with scripts/fork/build_env.sh, which only knows plain values
 env:
+  UPSTREAM_REPOSITORY: jiangtian616/JHenTai
   FLUTTER_VERSION: 3.44.8 # keep in sync with build_publish.yml
   # Android application id and iOS bundle identifier
   EXPECTED_APP_ID: top.jtmonster.jhentai.fork
+  # The certificate of the fork's key. Android refuses an update that is signed with another one.
+  EXPECTED_CERT_SHA256: b1e1dbce0b30f365d0ea35056e899f6e91efa994cdbb0de57dd03e06dc5f95fb
   # The ONNX Runtime pod doesn't install below this, see ios/Podfile
   EXPECTED_IOS_MINIMUM: '15.1'
   # The built-in cover model of the recommender: weights are kept out of the repository, see assets/fork/cover/README.md
@@ -56,32 +74,29 @@ jobs:
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
+      upstream_tag: ${{ steps.inputs.outputs.upstream_tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # Upstream uses channel master, which clones the whole Flutter repo and checks out the tag.
-      # 3.44.8 is a stable release, so the prebuilt archive is enough.
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-
-      - name: Fetch cover model
+      # The same pattern as in scripts/fork/sync_upstream.sh. Checked here, so that a typing error costs no build.
+      - name: Check inputs
+        id: inputs
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o "$COVER_MODEL" \
-            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${COVER_MODEL_TAG}/$(basename "$COVER_MODEL")"
-          echo "${COVER_MODEL_SHA256}  ${COVER_MODEL}" | sha256sum -c -
+          PATTERN='^v[0-9][0-9A-Za-z.+_-]{0,60}$'
+          if [ -n "$UPSTREAM_TAG" ] && ! [[ $UPSTREAM_TAG =~ $PATTERN ]]; then
+            echo "::error::upstream_tag is not the name of a release of upstream"
+            exit 1
+          fi
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Flutter Pub Get
-        run: flutter pub get
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Test
-        run: flutter test
-
+      # The names of the release and of the files, the update check of the app, fork_sync.yml and altsource.py all rely on
+      # this form. Before anything of the checkout runs: it costs no build, and nothing can get at the result.
       - name: Version
         id: version
         run: |
@@ -91,27 +106,22 @@ jobs:
             echo "::error::no version in pubspec.yaml"
             exit 1
           fi
+          PATTERN='^[0-9]+(\.[0-9]+){1,3}$'
+          if ! [[ $VERSION =~ $PATTERN ]]; then
+            # In one line, or the rest would not be part of the message
+            echo "::error::the version in pubspec.yaml is not two to four numbers with dots between them: ${VERSION//[^0-9A-Za-z.+_-]/?}"
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-  android:
-    needs: test
-    if: inputs.android
-    runs-on: ubuntu-latest # must be x64, Flutter has no arm64 Linux host compiler for Android release builds
-    timeout-minutes: 45
-    env:
-      VERSION: ${{ needs.test.outputs.version }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Test scripts
+        run: scripts/fork/test_all.sh
 
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: zulu
-          java-version: '17'
-          cache: gradle
-
+      # Upstream uses channel master, which clones the whole Flutter repo and checks out the tag.
+      # 3.44.8 is a stable release, so the prebuilt archive is enough.
+      # With a limit of its own, like everything that downloads: nobody is there to cancel a download that hangs.
       - name: Setup Flutter
+        timeout-minutes: 10
         uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -119,33 +129,49 @@ jobs:
           cache: true
 
       - name: Fetch cover model
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 -o "$COVER_MODEL" \
-            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${COVER_MODEL_TAG}/$(basename "$COVER_MODEL")"
-          echo "${COVER_MODEL_SHA256}  ${COVER_MODEL}" | sha256sum -c -
+        run: scripts/fork/fetch_cover_model.sh
 
       - name: Flutter Pub Get
-        run: flutter pub get
+        run: scripts/fork/retry.sh 3 300 flutter pub get
 
-      - name: Setup signing
-        env:
-          KEYSTORE_BASE64: ${{ secrets.FORK_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.FORK_KEYSTORE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
-            echo "::error::FORK_KEYSTORE_BASE64 or FORK_KEYSTORE_PASSWORD is not set"
-            exit 1
-          fi
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
-          {
-            echo "storePassword=$KEYSTORE_PASSWORD"
-            echo "keyPassword=$KEYSTORE_PASSWORD"
-            echo "keyAlias=upload"
-            echo "storeFile=upload-keystore.jks"
-          } > android/key.properties
+      - name: Test
+        run: flutter test
 
+  # Unsigned: Gradle runs code of the app and of every plugin, and none of that may get near the key. See "sign".
+  android:
+    needs: test
+    if: inputs.android
+    runs-on: ubuntu-latest # must be x64, Flutter has no arm64 Linux host compiler for Android release builds
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 17
+        timeout-minutes: 10
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Flutter
+        timeout-minutes: 10
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Fetch cover model
+        run: scripts/fork/fetch_cover_model.sh
+
+      - name: Flutter Pub Get
+        run: scripts/fork/retry.sh 3 300 flutter pub get
+
+      # Without android/key.properties Gradle leaves the APK unsigned, see android/app/build.gradle.
       # --split-per-abi must stay: it adds 2000 to the arm64 versionCode, dropping it would look like a downgrade
       - name: Build
         id: build
@@ -153,19 +179,30 @@ jobs:
           set -euo pipefail
           flutter build apk -t lib/src/main.dart --release \
             --split-per-abi --target-platform android-arm64 \
-            --build-number $((100000 + GITHUB_RUN_NUMBER))
-          APK="JHenTai-fork-${VERSION}-${GITHUB_RUN_NUMBER}-arm64-v8a.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$APK"
-          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+            --build-number $((100000 + GITHUB_RUN_NUMBER)) \
+            --dart-define=FORK_BUILD="$GITHUB_RUN_NUMBER" --dart-define=FORK_REPOSITORY="$GITHUB_REPOSITORY"
+          # Gradle calls it "app-arm64-v8a-release-unsigned.apk". Flutter copies it to this directory under the name without
+          # "-unsigned". Should it stop doing that, either name will do.
+          APK=
+          for FILE in build/app/outputs/flutter-apk/app-arm64-v8a-release{,-unsigned}.apk; do
+            if [ -f "$FILE" ]; then
+              APK=$FILE
+            fi
+          done
+          if [ -z "$APK" ]; then
+            echo "::error::the build left no APK where it should be"
+            find build/app/outputs -name '*.apk'
+            exit 1
+          fi
+          mkdir -p build/unsigned
+          cp "$APK" build/unsigned/app.apk
 
-      # Without a keystore Gradle still produces an (unsigned) APK under the same name, so check the result
-      - name: Verify signature and package id
+      - name: Verify package id and contents
         env:
-          APK: ${{ steps.build.outputs.apk }}
+          APK: build/unsigned/app.apk
         run: |
           set -euo pipefail
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
           "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$RUNNER_TEMP/badging.txt"
           head -n 1 "$RUNNER_TEMP/badging.txt"
           if ! grep -qF "package: name='${EXPECTED_APP_ID}'" "$RUNNER_TEMP/badging.txt"; then
@@ -180,18 +217,93 @@ jobs:
               exit 1
             fi
           done
+          unzip -p "$APK" lib/arm64-v8a/libapp.so > "$RUNNER_TEMP/libapp.so"
+          python3 -I scripts/fork/check_dart_code.py "$RUNNER_TEMP/libapp.so"
+          ls -l "$APK"
+
+      # Not named fork-*: whatever is named like that gets attached to the release
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-android-arm64
+          path: build/unsigned/app.apk
+          if-no-files-found: error
+
+  # The only job with the key. No checkout, no cache and no action but those for the artifacts: see the top of this file.
+  sign:
+    needs: [test, android]
+    if: inputs.android
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      APK: JHenTai-fork-${{ needs.test.outputs.version }}-${{ github.run_number }}-arm64-v8a.apk
+    steps:
+      - name: Download Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-android-arm64
+          path: unsigned
+
+      # Before signing: the signature covers every byte, so the file must not be changed after it. Gradle aligns the APK
+      # already. 16 is the page size in KB that libraries have to be aligned to since Android 15.
+      - name: Align
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "Using $BUILD_TOOLS"
+          echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+          if "$BUILD_TOOLS/zipalign" -c -P 16 4 unsigned/app.apk; then
+            echo "The APK is aligned"
+          else
+            echo "::warning::the APK that Gradle built was not aligned, it is aligned now"
+            "$BUILD_TOOLS/zipalign" -P 16 4 unsigned/app.apk unsigned/aligned.apk
+            mv unsigned/aligned.apk unsigned/app.apk
+          fi
+
+      # Only scheme v2, as Gradle did it: v1 is for Android 6 and older, which the app doesn't run on. By itself apksigner
+      # would add v3, and v4 in a file of its own.
+      - name: Sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FORK_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FORK_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::FORK_KEYSTORE_BASE64 or FORK_KEYSTORE_PASSWORD is not set"
+            exit 1
+          fi
+          (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload-keystore.jks")
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/upload-keystore.jks" --ks-key-alias upload \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
+            --in unsigned/app.apk --out "$APK"
+
+      # Here, so that it is gone before the next action runs
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload-keystore.jks"
+
+      - name: Verify signature
+        run: |
+          set -euo pipefail
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/signature.txt"
+          # In front of this, version 36 of the build tools writes "Signer #1", and version 37 "V2 Signer:"
+          CERTIFICATES=$(sed -n 's/^.*certificate SHA-256 digest: *//p' "$RUNNER_TEMP/signature.txt" | sort -u)
+          if [ "$CERTIFICATES" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::the APK is not signed with the certificate of the fork, nobody could install it as an update"
+            exit 1
+          fi
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
           ls -l "$APK"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: fork-android-arm64
-          path: ${{ steps.build.outputs.apk }}
+          path: ${{ env.APK }}
           if-no-files-found: error
-
-      - name: Remove signing material
-        if: always()
-        run: rm -f android/app/upload-keystore.jks android/key.properties
 
   # Unsigned: whoever installs the IPA signs it (AltStore, SideStore, Sideloadly, a developer account)
   ios:
@@ -204,8 +316,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Xcode
+        timeout-minutes: 5
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -214,6 +329,7 @@ jobs:
         run: xcodebuild -version
 
       - name: Setup Flutter
+        timeout-minutes: 10
         uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -221,14 +337,16 @@ jobs:
           cache: true
 
       - name: Fetch cover model
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 -o "$COVER_MODEL" \
-            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${COVER_MODEL_TAG}/$(basename "$COVER_MODEL")"
-          echo "${COVER_MODEL_SHA256}  ${COVER_MODEL}" | shasum -a 256 -c -
+        run: scripts/fork/fetch_cover_model.sh
 
       - name: Flutter Pub Get
-        run: flutter pub get
+        run: scripts/fork/retry.sh 3 300 flutter pub get
+
+      # The other script tests only run on Linux. This one is about processes and signals, where macOS differs, and every
+      # download below depends on it.
+      - name: Test retry.sh
+        timeout-minutes: 5
+        run: scripts/fork/test_retry.sh
 
       # The pods of ONNX Runtime can't be downloaded any more, see ios/fork/README.md
       - name: Fetch ONNX Runtime
@@ -236,16 +354,19 @@ jobs:
 
       # The steps and their order follow build_publish.yml. Podfile.lock isn't kept current upstream, hence "pod update".
       - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release
+        run: >-
+          scripts/fork/retry.sh 3 600
+          xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release
 
       - name: Build
         id: build
         run: |
           set -euo pipefail
-          flutter precache --ios
-          (cd ios && pod update)
+          scripts/fork/retry.sh 3 600 flutter precache --ios
+          (cd ios && ../scripts/fork/retry.sh 3 900 pod update)
           flutter build ios -t lib/src/main.dart --release --no-codesign \
-            --build-number $((100000 + GITHUB_RUN_NUMBER))
+            --build-number $((100000 + GITHUB_RUN_NUMBER)) \
+            --dart-define=FORK_BUILD="$GITHUB_RUN_NUMBER" --dart-define=FORK_REPOSITORY="$GITHUB_REPOSITORY"
           sh thin-payload.sh build/ios/iphoneos/*.app
           mkdir -p build/Payload
           mv build/ios/iphoneos/*.app build/Payload
@@ -302,6 +423,8 @@ jobs:
             exit 1
           fi
 
+          python3 -I scripts/fork/check_dart_code.py "$APP/Frameworks/App.framework/App"
+
       - name: Package
         env:
           IPA: ${{ steps.build.outputs.ipa }}
@@ -317,14 +440,29 @@ jobs:
           path: ${{ steps.build.outputs.ipa }}
           if-no-files-found: error
 
+      - name: Describe app for AltStore
+        run: |
+          set -euo pipefail
+          python3 -I scripts/fork/altsource.py describe build/Payload/*.app > "$RUNNER_TEMP/ios-app.json"
+          cat "$RUNNER_TEMP/ios-app.json"
+
+      # Not named fork-*: whatever is named like that gets attached to the release
+      - name: Upload app description
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app-description
+          path: ${{ runner.temp }}/ios-app.json
+          if-no-files-found: error
+
   release:
-    needs: [test, android, ios]
+    needs: [test, sign, ios]
     # Every platform that was asked for must have succeeded: one that failed, timed out or got no runner ends as
-    # "failure" or "cancelled", and a release without it would look complete. One that was left out is "skipped".
+    # "failure" or "cancelled", and a release without it would look complete. One that was left out is "skipped". So is
+    # "sign" if "android" failed, which is why inputs.android is asked, and not whether "sign" was skipped.
     if: >-
       ${{ always() && !cancelled() && inputs.release && needs.test.result == 'success'
       && (inputs.android || inputs.ios)
-      && (needs.android.result == 'success' || !inputs.android)
+      && (needs.sign.result == 'success' || !inputs.android)
       && (needs.ios.result == 'success' || !inputs.ios) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -345,6 +483,7 @@ jobs:
           TAG: fork-${{ needs.test.outputs.version }}-${{ github.run_number }}
           WITH_ANDROID: ${{ inputs.android }}
           WITH_IOS: ${{ inputs.ios }}
+          UPSTREAM_TAG: ${{ needs.test.outputs.upstream_tag }}
         run: |
           set -euo pipefail
           ls -l artifacts
@@ -366,4 +505,236 @@ jobs:
               echo "- \`.ipa\`: iOS ${EXPECTED_IOS_MINIMUM} and later, unsigned: it has to be signed when it is installed (AltStore, SideStore, Sideloadly or a developer account)"
             fi
           } > notes.md
-          gh release create "$TAG" artifacts/* --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
+          if [ -n "$UPSTREAM_TAG" ]; then
+            # A plus sign in a URL can mean a space
+            ENCODED_TAG=${UPSTREAM_TAG//+/%2B}
+            {
+              echo
+              echo "Follows upstream's release [\`${UPSTREAM_TAG}\`](${GITHUB_SERVER_URL}/${UPSTREAM_REPOSITORY}/releases/tag/${ENCODED_TAG})."
+            } >> notes.md
+            if gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${ENCODED_TAG}" > upstream.json; then
+              # The zero-width space keeps GitHub from telling everybody who is mentioned there about a release of a fork
+              jq -r '(.body // "") | gsub("\r"; "") | if length > 20000 then .[:20000] + "…" else . end
+                | gsub("@"; "@\u200b") | if test("\\S") then "\n---\n\n" + . else empty end' upstream.json >> notes.md
+            else
+              echo "::warning::upstream's release notes could not be fetched, the release only has the link"
+            fi
+          fi
+
+          # "Latest" is what GitHub shows first and what the app falls back to. An old run that is run again must not take
+          # that from a newer release. The number at the end is the one that counts, as in fork_sync.yml. If it can't be
+          # found out, this stops: nothing is released yet, so the job can simply be run again.
+          for ATTEMPT in 1 2 3; do
+            if gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > tags.txt; then
+              break
+            fi
+            echo "Attempt ${ATTEMPT} failed"
+            if [ "$ATTEMPT" -eq 3 ]; then
+              echo "::error::the releases of the fork can't be read. Nothing was released, use \"Re-run failed jobs\""
+              exit 1
+            fi
+            sleep 10
+          done
+          NEWEST=$(sed -nE 's/^fork-[0-9.]+-([0-9]+)$/\1/p' tags.txt | sort -n | tail -n 1)
+          LATEST=true
+          if [ "${NEWEST:-0}" -gt "$GITHUB_RUN_NUMBER" ]; then
+            LATEST=false
+            echo "::warning::there is a newer release already (run ${NEWEST}), so this one is not marked as the latest"
+          fi
+          gh release create "$TAG" artifacts/* --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md --latest="$LATEST"
+
+  # The source that AltStore and SideStore look for updates in. It is a file on a branch of its own, whose URL must never
+  # change: it is what AltStore knows a source by, and a user would have to add it again.
+  #
+  # AltStore offers every new build. SideStore only compares the version and not the build number, so it says nothing about
+  # another build of the same version. That can't be changed here: the version has to be the one of the app.
+  #
+  # Two jobs, because the script that makes the source is of the checkout, see the top of this file.
+  altsource_build:
+    needs: [test, ios, release]
+    # always() because "android" and "sign" may have been left out, which would skip this job as well
+    if: >-
+      ${{ always() && !cancelled() && needs.release.result == 'success' && needs.ios.result == 'success'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: fork-${{ needs.test.outputs.version }}-${{ github.run_number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download app description
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-app-description
+          path: ${{ runner.temp }}/ios-app
+
+      - name: Read release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for ATTEMPT in 1 2 3 4 5; do
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "$RUNNER_TEMP/release.json"; then
+              exit 0
+            fi
+            echo "Attempt ${ATTEMPT} failed"
+            sleep 15
+          done
+          echo "::error::the release ${TAG} can't be read"
+          exit 1
+
+      # Without the token of the step before
+      - name: Build source
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/fork/altsource.py build --release "$RUNNER_TEMP/release.json" \
+            --app "$RUNNER_TEMP/ios-app/ios-app.json" --repository "$GITHUB_REPOSITORY" --branch "$DEFAULT_BRANCH" \
+            > "$RUNNER_TEMP/AltSource.json"
+          python3 -I scripts/fork/altsource.py validate "$RUNNER_TEMP/AltSource.json"
+          cat "$RUNNER_TEMP/AltSource.json"
+
+      - name: Upload source
+        uses: actions/upload-artifact@v4
+        with:
+          name: altstore-source
+          path: ${{ runner.temp }}/AltSource.json
+          if-no-files-found: error
+
+      # No later run repairs this by itself: fork_sync.yml only looks at the releases. Also after a time limit, which GitHub
+      # counts as cancelled.
+      - name: Say what is missing
+        if: failure() || cancelled()
+        run: |
+          {
+            echo "### The release is out, the source for AltStore and SideStore is not"
+            echo
+            echo "\`${TAG}\` is released, but the source doesn't offer it yet. \"Re-run failed jobs\" in this run finishes it," \
+              "without another build. If it fails again, the step that failed says why."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  altsource:
+    needs: [test, altsource_build]
+    # always() for the same reason as above
+    if: ${{ always() && !cancelled() && needs.altsource_build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.test.outputs.version }}
+      TAG: fork-${{ needs.test.outputs.version }}-${{ github.run_number }}
+      FEED_BRANCH: fork-altsource
+    steps:
+      # Leaves the token behind for the push. Nothing of what is checked out is run.
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download source
+        uses: actions/download-artifact@v4
+        with:
+          name: altstore-source
+          path: ${{ runner.temp }}/source
+
+      # "altsource_build" did more checks than these, but with a script of the checkout. Here it only counts that the source
+      # offers this build of this app, from this release, and nothing else.
+      - name: Check source
+        run: |
+          set -euo pipefail
+          SOURCE="$RUNNER_TEMP/source/AltSource.json"
+          export BUILD=$((100000 + GITHUB_RUN_NUMBER))
+          export URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/JHenTai-fork-${VERSION}-${GITHUB_RUN_NUMBER}-unsigned.ipa"
+          # check <what is wrong otherwise> <condition>. With --slurp, as there could be more than one text of JSON in the file.
+          check() {
+            if ! jq --exit-status --slurp "$2" "$SOURCE" > /dev/null; then
+              echo "::error::the source is not published: $1"
+              exit 1
+            fi
+          }
+          check "it is not a JSON object" 'length == 1 and (.[0] | type == "object")'
+          check "it doesn't have exactly one app with one version" \
+            '.[0].apps | type == "array" and length == 1 and (.[0].versions | type == "array" and length == 1)'
+          check "the bundle identifier is not ${EXPECTED_APP_ID}" '.[0].apps[0].bundleIdentifier == env.EXPECTED_APP_ID'
+          check "the download is not ${URL}" '.[0].apps[0].versions[0].downloadURL == env.URL'
+          check "the build number is not the one of this run" '.[0].apps[0].versions[0].buildVersion == env.BUILD'
+
+      # Before the source is published: AltStore offers the update at once. One byte is enough to know.
+      - name: Check download
+        run: |
+          set -euo pipefail
+          URL=$(jq -r '.apps[0].versions[0].downloadURL' "$RUNNER_TEMP/source/AltSource.json")
+          curl -fsSL --range 0-0 --connect-timeout 30 --max-time 60 --retry 5 --retry-delay 10 --retry-all-errors \
+            -o /dev/null -w '%{http_code}\n' "$URL"
+
+      # Made without a working tree, so there can't be anything else on the branch
+      - name: Publish source
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'
+          export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          done_with() {
+            echo "$1"
+            {
+              echo "### Source for AltStore and SideStore"
+              echo
+              echo "$1"
+              echo
+              echo "\`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/AltSource.json\`"
+              echo
+              echo "AltStore offers every new build. SideStore only does so when the version rises: whoever has ${VERSION}" \
+                "already is not told about another build of it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          BUILD=$(jq -r '.apps[0].versions[0].buildVersion' "$RUNNER_TEMP/source/AltSource.json")
+          BLOB=$(git hash-object -w "$RUNNER_TEMP/source/AltSource.json")
+          TREE=$(printf '100644 blob %s\tAltSource.json\n' "$BLOB" | git mktree)
+          for ATTEMPT in 1 2; do
+            PARENT=()
+            STATUS=0
+            git ls-remote --exit-code origin "refs/heads/${FEED_BRANCH}" || STATUS=$?
+            if [ "$STATUS" -eq 0 ]; then
+              git fetch --no-tags --depth 1 origin "refs/heads/${FEED_BRANCH}"
+              TIP=$(git rev-parse --verify FETCH_HEAD)
+              PARENT=(-p "$TIP")
+              if [ "$(git rev-parse --verify "$TIP^{tree}")" = "$TREE" ]; then
+                done_with "It has ${TAG} already."
+              fi
+              # An old run that is run again must not take the users back
+              PUBLISHED=$(git show "$TIP:AltSource.json" | jq -r '.apps[0].versions[0].buildVersion' || true)
+              if [[ $PUBLISHED =~ ^[0-9]+$ ]] && [ "$PUBLISHED" -gt "$BUILD" ]; then
+                done_with "It has a newer build already (${PUBLISHED}) and stays as it is."
+              fi
+            elif [ "$STATUS" -ne 2 ]; then
+              # 2 is "no such branch"
+              echo "::error::the branch ${FEED_BRANCH} can't be read"
+              exit 1
+            fi
+            COMMIT=$(git commit-tree "$TREE" "${PARENT[@]}" -m "AltStore source for ${TAG}")
+            if git push origin "${COMMIT}:refs/heads/${FEED_BRANCH}"; then
+              done_with "It offers ${TAG} now."
+            fi
+            echo "Attempt ${ATTEMPT} failed"
+            sleep 5
+          done
+          echo "::error::the source could not be pushed"
+          exit 1
+
+      # The same words as in "altsource_build"
+      - name: Say what is missing
+        if: failure() || cancelled()
+        run: |
+          {
+            echo "### The release is out, the source for AltStore and SideStore is not"
+            echo
+            echo "\`${TAG}\` is released, but the source doesn't offer it yet. \"Re-run failed jobs\" in this run finishes it," \
+              "without another build. If it fails again, the step that failed says why."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -19,7 +19,9 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 echo "Downloading ONNX Runtime ${VERSION}"
-curl -fsSL --retry 3 -o "$WORK/package.nupkg" "$PACKAGE_URL"
+# A download that stalls is given up and tried again: without the limits, curl waits for as long as the connection stays open
+curl -fsSL --connect-timeout 30 --speed-limit 20000 --speed-time 60 --max-time 900 \
+  --retry 5 --retry-delay 5 --retry-all-errors -o "$WORK/package.nupkg" "$PACKAGE_URL"
 echo "${PACKAGE_SHA256}  $WORK/package.nupkg" | shasum -a 256 -c -
 
 # The package is a zip file, the framework is another one inside of it

@@ -1,0 +1,628 @@
+name: Fork sync
+
+# Once a day: looks whether upstream has released. If so, it merges that release if that works without conflicts, and
+# starts a build. What upstream has not released yet is left alone, see UPSTREAM_FOLLOW.
+#
+# Of the jobs in this file, "test" is the only one that runs what upstream wrote, and its token can only read. So can the
+# one of "merge", which has upstream's files in its working tree, but runs the fork's scripts from a copy. "push" and
+# "release" can write, and run nothing but what is in this file: a merge never changes it, see
+# scripts/fork/sync_upstream.sh, whereas a script of the branch may already be upstream's.
+#
+# That is all this file can promise. The build that "release" starts compiles upstream's code and runs its build scripts,
+# without anybody having looked at them, and the app that comes out of it is signed and released. What is kept away from
+# them there is described in fork_android.yml.
+#
+# Steps that can hang have a time limit of their own, and the one of each job is above their sum: a step that runs out of
+# time fails, but a job that does is cancelled, and whoever wants mail about failures only would hear nothing.
+#
+# Nobody reads the logs of a job that succeeded. So whatever needs a person makes the run fail, GitHub then writes to the
+# owner, and the summary of the run says what to do.
+on:
+  schedule:
+    - cron: '23 21 * * *' # an odd minute: GitHub delays or drops what is due at the full hour
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Start a build with a release (auto = if upstream released something new; always cancels a build that is running)
+        type: choice
+        options:
+          - auto
+          - never
+          - always
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: jiangtian616/JHenTai
+  # Only what upstream released gets into the fork, so that no build has code in it that upstream itself doesn't consider
+  # ready. With "branch" UPSTREAM_BRANCH is merged as well, every day, as soon as the latest release is in the fork.
+  UPSTREAM_FOLLOW: releases
+  UPSTREAM_BRANCH: master
+  # The workflow files of upstream that fork_android.yml follows, separated by spaces. See the job "notice".
+  WATCHED_WORKFLOWS: build_publish.yml
+  # The branch that is brought forward is the one that this runs on. The schedule runs on the default branch.
+  BRANCH: ${{ github.ref_name }}
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    outputs:
+      # A merge that had to be continued has the final say
+      state: ${{ steps.continue.outputs.state || steps.merge.outputs.state }}
+      head: ${{ steps.continue.outputs.head || steps.merge.outputs.head }}
+      target: ${{ steps.continue.outputs.target || steps.merge.outputs.target }}
+      kind: ${{ steps.continue.outputs.target_kind || steps.merge.outputs.target_kind }}
+      name: ${{ steps.continue.outputs.target_name || steps.merge.outputs.target_name }}
+      merge: ${{ steps.continue.outputs.merge || steps.merge.outputs.merge }}
+      release_commit: ${{ steps.continue.outputs.release_commit || steps.merge.outputs.release_commit }}
+      upstream_tag: ${{ steps.continue.outputs.release_tag || steps.merge.outputs.release_tag }}
+      watched_changes: ${{ steps.continue.outputs.watched_changes || steps.merge.outputs.watched_changes }}
+      bundle_sha256: ${{ steps.bundle.outputs.sha256 }}
+    steps:
+      # A push to "master" or of a tag "v..." is what upstream's own publishing workflow waits for
+      - name: Check branch
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != branch ] || [ "$BRANCH" = master ]; then
+            echo "::error::this runs on a branch of the fork, and not on master"
+            exit 1
+          fi
+
+      # With "ref" it is the tip of the branch, and not the commit that was the tip when the run was queued
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # From "Merge" on, upstream's files can be in the working tree, and "flutter pub get" writes to places that upstream
+      # may have turned into links to other files. So nothing that is run after that comes from there, only from this
+      # copy, and that is write-protected. The workflow files are in it because build_env.sh reads one of them.
+      - name: Copy the fork's scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fork/scripts" "$RUNNER_TEMP/fork/.github"
+          cp -R scripts/fork "$RUNNER_TEMP/fork/scripts/"
+          cp -R .github/workflows "$RUNNER_TEMP/fork/.github/"
+          find "$RUNNER_TEMP/fork" -type f -exec chmod a-w {} +
+
+      # The name goes on as a file, the script decides whether it accepts it
+      - name: Find upstream's latest release
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=
+          PROBLEM="GitHub's API could not be read"
+          for ATTEMPT in 1 2 3; do
+            if gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" > "$RUNNER_TEMP/upstream.json"; then
+              TAG=$(jq -r '.tag_name // ""' "$RUNNER_TEMP/upstream.json")
+              PROBLEM="the answer of GitHub's API names no release"
+              break
+            fi
+            echo "Attempt ${ATTEMPT} failed"
+            sleep 10
+          done
+          printf '%s\n' "$TAG" | tee "$RUNNER_TEMP/upstream-tag"
+          if [ -n "$TAG" ]; then
+            exit 0
+          fi
+          if [ "$UPSTREAM_FOLLOW" = branch ]; then
+            echo "::warning::upstream's latest release is not known (${PROBLEM}), only its branch is looked at"
+            exit 0
+          fi
+          # Not a warning: were this to happen every day, the fork would stand still and nobody would learn of it
+          echo "::error::upstream's latest release is not known: ${PROBLEM}"
+          {
+            echo "### Upstream's latest release is not known"
+            echo
+            echo "The reason: ${PROBLEM}. Nothing was changed, the next daily run tries again. If this comes back, look at" \
+              "${GITHUB_SERVER_URL}/${UPSTREAM_REPOSITORY}/releases"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      # Fetches up to two times, with three attempts of 90 seconds each
+      - name: Merge
+        id: merge
+        timeout-minutes: 13
+        run: |
+          set -euo pipefail
+          UPSTREAM_URL="${GITHUB_SERVER_URL}/${UPSTREAM_REPOSITORY}.git" \
+            UPSTREAM_TAG="$(cat "$RUNNER_TEMP/upstream-tag")" \
+            SYNC_OUTPUT="$GITHUB_OUTPUT" SYNC_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            "$RUNNER_TEMP/fork/scripts/fork/sync_upstream.sh" merge
+
+      - name: Read versions
+        if: steps.merge.outputs.state == 'regenerate'
+        run: |
+          "$RUNNER_TEMP/fork/scripts/fork/build_env.sh" FLUTTER_VERSION >> "$GITHUB_ENV"
+
+      # Without the cache, here and in "test": fork_android.yml uses the same one, and what upstream's code leaves in it
+      # would still be there after a merge that was never pushed
+      - name: Setup Flutter
+        if: steps.merge.outputs.state == 'regenerate'
+        timeout-minutes: 10
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: false
+
+      - name: Flutter Pub Get
+        if: steps.merge.outputs.state == 'regenerate'
+        timeout-minutes: 17
+        run: |
+          "$RUNNER_TEMP/fork/scripts/fork/retry.sh" 3 300 flutter pub get
+
+      - name: Continue merge
+        id: continue
+        if: steps.merge.outputs.state == 'regenerate'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          UPSTREAM_URL="${GITHUB_SERVER_URL}/${UPSTREAM_REPOSITORY}.git" \
+            SYNC_OUTPUT="$GITHUB_OUTPUT" SYNC_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            "$RUNNER_TEMP/fork/scripts/fork/sync_upstream.sh" continue
+
+      # The other jobs get the commit itself. Were they to merge again, they could end up with something else.
+      - name: Bundle merge
+        id: bundle
+        if: (steps.continue.outputs.state || steps.merge.outputs.state) == 'merged'
+        env:
+          HEAD_BEFORE: ${{ steps.continue.outputs.head || steps.merge.outputs.head }}
+        run: |
+          set -euo pipefail
+          git bundle create "$RUNNER_TEMP/merge.bundle" refs/sync/merge "^$HEAD_BEFORE"
+          SHA256=$(sha256sum "$RUNNER_TEMP/merge.bundle" | cut -d ' ' -f 1)
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Artifact
+        if: steps.bundle.outcome == 'success'
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge
+          path: ${{ runner.temp }}/merge.bundle
+          if-no-files-found: error
+
+      # The last word: with any other state the jobs below are skipped, and the run would look as if all were well
+      - name: Stop if upstream is not merged
+        env:
+          STATE: ${{ steps.continue.outputs.state || steps.merge.outputs.state }}
+        run: |
+          case "$STATE" in
+            up-to-date | merged) ;;
+            conflict)
+              echo "::error::upstream has to be merged by hand, the summary of this run says how"
+              exit 1
+              ;;
+            *)
+              echo "::error::the merge came to no end, its state is \"${STATE}\""
+              {
+                echo "### The merge came to no end"
+                echo
+                echo "Its last state is \"${STATE}\". Nothing was pushed, \`${BRANCH}\` is as it was. This should not happen: look at" \
+                  "the log of the steps \"Merge\" and \"Continue merge\"."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+
+  test:
+    needs: merge
+    if: needs.merge.outputs.state == 'merged'
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    env:
+      MERGE: ${{ needs.merge.outputs.merge }}
+      BUNDLE_SHA256: ${{ needs.merge.outputs.bundle_sha256 }}
+    steps:
+      # With the full history: the bundle only has what is new, and builds on older commits
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.merge.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Artifact
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          name: merge
+          path: ${{ runner.temp }}/merge
+
+      - name: Check out merge
+        run: |
+          set -euo pipefail
+          echo "${BUNDLE_SHA256}  ${RUNNER_TEMP}/merge/merge.bundle" | sha256sum -c -
+          git fetch --no-tags "$RUNNER_TEMP/merge/merge.bundle" refs/sync/merge:refs/sync/merge
+          git checkout --quiet --detach "$MERGE"
+
+      # From here on the same checks as in the test job of fork_android.yml
+      - name: Test scripts
+        timeout-minutes: 10
+        run: scripts/fork/test_all.sh
+
+      - name: Read versions
+        run: scripts/fork/build_env.sh FLUTTER_VERSION COVER_MODEL COVER_MODEL_TAG COVER_MODEL_SHA256 >> "$GITHUB_ENV"
+
+      - name: Setup Flutter
+        timeout-minutes: 10
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: false
+
+      - name: Fetch cover model
+        timeout-minutes: 15
+        run: scripts/fork/fetch_cover_model.sh
+
+      - name: Flutter Pub Get
+        timeout-minutes: 17
+        run: scripts/fork/retry.sh 3 300 flutter pub get
+
+      - name: Test
+        timeout-minutes: 20
+        run: flutter test
+
+      - name: Summary
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [ "$STATUS" = success ]; then
+            echo "### The tests pass with the merge" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### The tests did not pass with the merge"
+              echo
+              echo "It was not pushed, \`${BRANCH}\` is as it was. The step that failed says what is wrong. Merge by hand and" \
+                "fix it, or run this again if it was a passing fault. The next daily run tries again as well."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  push:
+    needs: [merge, test]
+    if: needs.merge.outputs.state == 'merged'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      HEAD_BEFORE: ${{ needs.merge.outputs.head }}
+      TARGET: ${{ needs.merge.outputs.target }}
+      MERGE: ${{ needs.merge.outputs.merge }}
+      BUNDLE_SHA256: ${{ needs.merge.outputs.bundle_sha256 }}
+    steps:
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Download Artifact
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          name: merge
+          path: ${{ runner.temp }}/merge
+
+      - name: Verify and push
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          stop() {
+            echo "::error::$1"
+            printf '### %s\n\n%s\n' "${2:-Not pushed}" "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          tip() {
+            git ls-remote origin "refs/heads/$BRANCH" | cut -f 1
+          }
+          MOVED="Somebody pushed to ${BRANCH} while the merge was tested. It was not pushed, the next run tries again."
+
+          echo "${BUNDLE_SHA256}  ${RUNNER_TEMP}/merge/merge.bundle" | sha256sum -c - \
+            || stop "The merge is not the one that was made and tested."
+          TIP=$(tip)
+          [ "$TIP" = "$HEAD_BEFORE" ] || stop "$MOVED"
+
+          git fetch --no-tags "$RUNNER_TEMP/merge/merge.bundle" refs/sync/merge:refs/sync/merge
+          FETCHED=$(git rev-parse --verify refs/sync/merge)
+          [ "$FETCHED" = "$MERGE" ] || stop "The bundle has another commit than the merge."
+          PARENTS=$(git rev-list --parents -n 1 "$MERGE")
+          [ "$PARENTS" = "$MERGE $HEAD_BEFORE $TARGET" ] || stop "The merge has other parents than it should have."
+          git diff --quiet --no-ext-diff "$HEAD_BEFORE" "$MERGE" -- .github/workflows \
+            || stop "The merge changes workflow files, which this token may not push."
+
+          # Not forced: if the branch moves at this very moment, the server refuses
+          if ! git push origin "$MERGE:refs/heads/$BRANCH"; then
+            # The push can have arrived although the answer got lost, so the branch has the last word
+            TIP=
+            for _ in 1 2 3; do
+              if TIP=$(tip) && [ -n "$TIP" ]; then
+                break
+              fi
+              sleep 10
+            done
+            case "$TIP" in
+              "$MERGE") echo "::warning::git reported an error, but the merge has arrived" ;;
+              "$HEAD_BEFORE") stop "GitHub refused the push, see the log." ;;
+              '') stop "The push ended with an error, and GitHub doesn't say whether the merge has arrived. The next run goes on from what is there." "Pushed or not" ;;
+              *) stop "$MOVED" ;;
+            esac
+          fi
+          {
+            echo "### Pushed"
+            echo
+            echo "\`${BRANCH}\` is at [\`${MERGE:0:7}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${MERGE}) now."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: [merge, push]
+    # With nothing to merge, "test" and "push" are skipped. always() is needed to get past that, so the rest says what
+    # must have gone well. Not every event has the name of the default branch, but a schedule runs on nothing else.
+    if: >-
+      ${{ always() && !cancelled() && needs.merge.result == 'success'
+      && (needs.merge.outputs.state == 'up-to-date' || needs.push.result == 'success')
+      && (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 175
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # With all tags, and including what was just pushed
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # GitHub stops the schedules of a public repository after 60 days without activity. Only when it gets close: it is
+      # not known whether this changes who is told about runs that fail.
+      - name: Keep the schedule alive
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          AGE=$((($(date +%s) - $(git log -1 --format=%ct)) / 86400))
+          echo "The newest commit is ${AGE} days old"
+          if [ "$AGE" -gt 45 ]; then
+            gh workflow enable fork_sync.yml
+            echo "The newest commit is ${AGE} days old, so the schedule was enabled again." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Decide
+        id: decide
+        timeout-minutes: 5
+        env:
+          RELEASE: ${{ inputs.release || 'auto' }}
+          UPSTREAM_TAG: ${{ needs.merge.outputs.upstream_tag }}
+          UPSTREAM_COMMIT: ${{ needs.merge.outputs.release_commit }}
+        run: |
+          set -euo pipefail
+          decide() {
+            echo "start=$1" >> "$GITHUB_OUTPUT"
+            echo "$2"
+            if [ "$1" = true ]; then
+              printf '### A build is due\n\n%s\n\n' "$2" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '### No build\n\n%s\n\n' "$2" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          }
+          # An error of git must not pass for a "no"
+          contains() {
+            local status=0
+            git merge-base --is-ancestor "$2" "$1" || status=$?
+            if [ "$status" -gt 1 ]; then
+              echo "::error::$1 and $2 can't be compared"
+              exit 1
+            fi
+            return "$status"
+          }
+
+          case "$RELEASE" in
+            never) decide false "This run was started with release = never." ;;
+            always) decide true "This run was started with release = always." ;;
+          esac
+
+          if [ -z "$UPSTREAM_COMMIT" ]; then
+            decide false "Upstream's latest release is not known, see the job \"merge\"."
+          fi
+          if ! contains HEAD "$UPSTREAM_COMMIT"; then
+            decide false "Upstream's ${UPSTREAM_TAG} is not in \`${BRANCH}\`."
+          fi
+
+          # The number at the end is the one that counts: it rises with every build, whatever the version is. A release that
+          # somebody made by hand for one platform only doesn't count, the users of the other one still wait.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false)
+              | select(any(.assets[]; .name | endswith(".apk")) and any(.assets[]; .name | endswith(".ipa")))
+              | .tag_name' > "$RUNNER_TEMP/tags"
+          NEWEST=$({ grep -E '^fork-[0-9.]+-[0-9]+$' "$RUNNER_TEMP/tags" || true; } \
+            | sed -E 's/^(.*-([0-9]+))$/\2 \1/' | sort -n | tail -n 1 | cut -d ' ' -f 2)
+          if [ -n "$NEWEST" ]; then
+            RELEASED=$(git rev-parse --verify "refs/tags/${NEWEST}^{commit}")
+            if contains "$RELEASED" "$UPSTREAM_COMMIT"; then
+              decide false "The newest release of the fork with an APK and an IPA, ${NEWEST}, contains upstream's ${UPSTREAM_TAG} already."
+            fi
+          fi
+
+          UNFINISHED=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/fork_android.yml/runs" \
+            -f branch="$BRANCH" -F per_page=100 --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [ "$UNFINISHED" -gt 0 ]; then
+            decide false "Upstream's ${UPSTREAM_TAG} is not released yet, but a build is waiting or running. The next run looks again."
+          fi
+          decide true "Upstream's ${UPSTREAM_TAG} is not in a release of the fork with an APK and an IPA yet (the newest of these: ${NEWEST:-none})."
+
+      # A push with this token starts no workflow, a dispatch does
+      - name: Start build
+        id: start
+        timeout-minutes: 10
+        if: steps.decide.outputs.start == 'true'
+        env:
+          UPSTREAM_TAG: ${{ needs.merge.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          newest_run() {
+            gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/fork_android.yml/runs" \
+              -f branch="$BRANCH" -f event=workflow_dispatch -F per_page=20 --jq '[.workflow_runs[].id] | max // 0'
+          }
+          BEFORE=$(newest_run)
+          jq -n --arg ref "$BRANCH" --arg tag "$UPSTREAM_TAG" \
+            '{ref: $ref, inputs: {android: "true", ios: "true", release: "true", upstream_tag: $tag}}' > "$RUNNER_TEMP/dispatch.json"
+          # dispatch [options of gh]: sets STARTED to "yes", to "no" if GitHub refused, and otherwise to "maybe": after an
+          # error of the server or without an answer there can be a build all the same
+          dispatch() {
+            local status
+            STARTED=yes
+            if ! gh api --include -X POST "$@" --input "$RUNNER_TEMP/dispatch.json" \
+                "repos/${GITHUB_REPOSITORY}/actions/workflows/fork_android.yml/dispatches" > "$RUNNER_TEMP/answer"; then
+              # From the status line, the message of gh doesn't always have it
+              status=$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' "$RUNNER_TEMP/answer")
+              echo "The status is ${status:-unknown}"
+              if [[ $status == 4?? ]]; then
+                STARTED=no
+              else
+                STARTED=maybe
+              fi
+            fi
+          }
+          # Since this version of the API the answer has the id of the run. The day it is not accepted any more, the build
+          # is started without it. Only after a refusal, so that there are never two.
+          dispatch -H "X-GitHub-Api-Version: 2026-03-10"
+          if [ "$STARTED" = no ]; then
+            echo "::warning::GitHub refused to start a build with this version of the API, trying without it"
+            dispatch
+          fi
+          if [ "$STARTED" = no ]; then
+            echo "::error::GitHub refused to start a build, see the log"
+            exit 1
+          fi
+          # What comes after the headers
+          RUN_ID=$(sed '1,/^\r*$/d' "$RUNNER_TEMP/answer" | jq -r '.workflow_run_id // 0' || true)
+          # Without it: ids only rise, so it is the newest run that wasn't there before
+          for _ in $(seq 30); do
+            if [[ $RUN_ID =~ ^[1-9][0-9]*$ ]]; then
+              break
+            fi
+            sleep 5
+            FOUND=$(newest_run || echo 0)
+            if [ "$FOUND" -gt "$BEFORE" ]; then
+              RUN_ID=$FOUND
+            fi
+          done
+          if ! [[ $RUN_ID =~ ^[1-9][0-9]*$ ]]; then
+            if [ "$STARTED" = maybe ]; then
+              echo "::error::the request for a build ended with an error, and there is no new run. The next run looks again"
+            else
+              echo "::error::a build was started, but its run can't be found"
+            fi
+            exit 1
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "[The build](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}) was started." >> "$GITHUB_STEP_SUMMARY"
+
+      # Nobody is told when a run fails that a token started. This run belongs to a person, so it fails along with it.
+      - name: Wait for build
+        timeout-minutes: 145
+        if: steps.decide.outputs.start == 'true'
+        env:
+          RUN_ID: ${{ steps.start.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          stop() {
+            echo "::error::$1"
+            printf '\n**%s**\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          FAILURES=0
+          # Less than the limit of the step, which would end without a word
+          while [ "$SECONDS" -lt $((140 * 60)) ]; do
+            if STATE=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.status + " " + (.conclusion // "")'); then
+              FAILURES=0
+              case "$STATE" in
+                "completed success")
+                  printf '\nIt succeeded, the release is out.\n' >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                completed*)
+                  {
+                    echo
+                    echo "- If its job \"release\" succeeded, the release is out and only the source for AltStore is missing. No later" \
+                      "run makes up for that: \"Re-run failed jobs\" in the build finishes it."
+                    echo "- If not, nothing was released. The next run starts another build."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                  stop "The build ended with \"${STATE#completed }\". The release may be out all the same, see the summary."
+                  ;;
+              esac
+            else
+              FAILURES=$((FAILURES + 1))
+              [ "$FAILURES" -lt 10 ] || stop "GitHub doesn't say how the build is doing."
+            fi
+            sleep 60
+          done
+          stop "The build takes longer than expected and is not watched any more."
+
+  # A merge never takes upstream's changes to workflow files along. Most of them don't matter here, but fork_android.yml
+  # follows upstream's build by hand, and falls behind if nobody looks. The summary of the merge lists the changes, but
+  # nobody reads that when a run succeeds. So this job fails on purpose. No other job needs it, and it waits for no build.
+  notice:
+    needs: [merge, push]
+    if: needs.push.result == 'success' && needs.merge.outputs.watched_changes > 0
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Tell about changes to upstream's build
+        env:
+          UPSTREAM_NAME: ${{ needs.merge.outputs.name }}
+          HEAD_BEFORE: ${{ needs.merge.outputs.head }}
+          TARGET: ${{ needs.merge.outputs.target }}
+          MERGE: ${{ needs.merge.outputs.merge }}
+        run: |
+          set -euo pipefail
+          read -r -a NAMES <<< "$WATCHED_WORKFLOWS"
+          FILES="${NAMES[*]/#/.github/workflows/}"
+          {
+            echo "### Nothing is broken, but please have a look"
+            echo
+            echo "The merge of upstream ${UPSTREAM_NAME} was tested and pushed, and a build may be on its way. This job only" \
+              "fails so that GitHub tells you about it."
+            echo
+            echo "Upstream changed how it builds the app (${WATCHED_WORKFLOWS}). The fork has a workflow of its own for that," \
+              "which a merge doesn't change. Does \`fork_android.yml\` need the same change, a new version of Flutter for example?"
+            echo
+            echo '```sh'
+            # The merge has both sides in its history, so this works in every clone
+            echo "git fetch --no-tags ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git ${MERGE}"
+            echo "git diff ${HEAD_BEFORE}...${TARGET} -- ${FILES}"
+            echo '```'
+            echo
+            echo "If it does, change it by hand. If it doesn't, there is nothing to do. You are told only once about each change."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Nothing is broken::Please have a look: upstream changed ${WATCHED_WORKFLOWS}. The merge was" \
+            "tested and pushed. Look whether fork_android.yml needs the same change, the summary of this run says how."
+          exit 1
