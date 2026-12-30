@@ -37,6 +37,8 @@ dependencies:
       path: packages/scrollable_positioned_list
   flutter_list_view: 1.1.21
   executor: 2.2.2
+  # fork: not at the end of the list, where upstream adds its own and every merge would conflict
+  onnxruntime_v2: 1.23.2+2
   retry: 3.1.2
   path: 1.9.1
   drift: 2.21.0
@@ -132,7 +134,6 @@ dependencies:
   volume_button_override:
     git:
       url: https://github.com/jiangtian616/volume_button_override
-  onnxruntime_v2: 1.23.2+2
 
 dependency_overrides:
   test_api: 0.6.0
